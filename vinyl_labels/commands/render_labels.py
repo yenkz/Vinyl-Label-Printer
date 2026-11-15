@@ -35,6 +35,7 @@ How to run it:
 
 import argparse
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -43,8 +44,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 from vinyl_labels import config
 from vinyl_labels.common import to_camelot
-from vinyl_labels.db import get_connection, init_db, mark_workflow_step
+from vinyl_labels.db import database_path, get_connection, init_db, mark_workflow_step
+from vinyl_labels.locking import artifact_lock
 from vinyl_labels.paths import project_path
+from vinyl_labels.profiles import command_hint, make_hint
 
 OUTPUT_DIR = project_path(config.OUTPUT_DIR)
 
@@ -283,7 +286,7 @@ def render_release(release, tracks, font_title, font_text, font_bpm, font_meta):
         # The key in Camelot ("8A"). No "?" when missing: most non-electronic
         # records will never have it.
         if track["key"]:
-            draw.text((col_key_x, y + 8), to_camelot(track["key"]), font=font_bpm, fill="black")
+            draw.text((col_key_x, y + 8), to_camelot(track["key"]) + ("?" if track["key_needs_review"] else ""), font=font_bpm, fill="black")
 
         y += ROW_HEIGHT
 
@@ -317,11 +320,73 @@ def parse_arguments(arguments=None):
     parser.add_argument("filter", nargs="?", help="artist/record text to match")
     parser.add_argument("--view", action="store_true", help="open newly rendered labels")
     parser.add_argument("--all", action="store_true", help="force regeneration")
+    parser.add_argument("--dry-run", action="store_true", help="report rendering decisions without changes")
     return parser.parse_args(arguments)
 
 
+def dry_run(args):
+    """Compare in-memory renderings with existing artifacts using a read-only DB."""
+    db_path = Path(database_path())
+    if not db_path.is_file():
+        print(f"No collection database. Run first: {command_hint('fetch')}")
+        return 1
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        releases = conn.execute("SELECT * FROM releases ORDER BY artist, title").fetchall()
+        filter_text = (args.filter or "").lower()
+        if filter_text:
+            releases = [r for r in releases if filter_text in f"{r['artist']} {r['title']}".lower()]
+        if not releases:
+            print("No matching records to render.")
+            return 1
+        fonts = load_fonts()
+        counts = dict(new=0, updated=0, unchanged=0, blocked=0, empty=0)
+        print("Dry run: no files or database state will be changed.\n")
+        for release in releases:
+            tracks = conn.execute(
+                "SELECT * FROM tracks WHERE release_id = ? ORDER BY sort_order, id",
+                (release["release_id"],),
+            ).fetchall()
+            label = f"{release['artist']} - {release['title']}"
+            if not tracks:
+                counts["empty"] += 1
+                print(f"Skipped: {label} (no tracks)")
+                continue
+            approved = sum(
+                bool((t["bpm"] is not None and t["bpm_verified"])
+                     or (t["bpm"] is None and t["bpm_unknown_approved"]))
+                for t in tracks
+            )
+            if approved != len(tracks):
+                counts["blocked"] += 1
+                print(f"Blocked: {label} ({approved}/{len(tracks)} tracks approved for printing)")
+                continue
+            output_path = OUTPUT_DIR / file_name(release)
+            existing = ([output_path] if output_path.exists() else []) + artifacts_for_release(
+                OUTPUT_DIR / "printed", release["release_id"]
+            )
+            image = render_release(release, tracks, *fonts)
+            if not (args.all or filter_text) and any(same_image(image, path) for path in existing):
+                counts["unchanged"] += 1
+                print(f"Unchanged: {label}")
+            elif existing:
+                counts["updated"] += 1
+                print(f"Would update: {output_path.name}")
+            else:
+                counts["new"] += 1
+                print(f"Would generate: {output_path.name}")
+        print("\nDry run: " + ", ".join(f"{count} {kind}" for kind, count in counts.items()) + ".")
+        return 0
+    finally:
+        conn.close()
+
+
+@artifact_lock
 def main(arguments=None):
     args = parse_arguments(arguments)
+    if args.dry_run:
+        return dry_run(args)
     open_preview = args.view
     process_all = args.all
     filter_text = (args.filter or "").lower()
@@ -338,7 +403,7 @@ def main(arguments=None):
     releases = cursor.fetchall()
 
     if not releases:
-        print("Your collection is empty. Run first: python -m vinyl_labels fetch")
+        print(f"Your collection is empty. Run first: {command_hint('fetch')}")
         conn.close()
         return 1
 
@@ -457,7 +522,7 @@ def main(arguments=None):
     )
     if waiting_for_validation:
         print(
-            f"{waiting_for_validation} records still need BPM review in `make edit`: "
+            f"{waiting_for_validation} records still need BPM review in `{make_hint('edit')}`: "
             "validate known values or explicitly approve unknown BPMs."
         )
 
@@ -467,10 +532,10 @@ def main(arguments=None):
         subprocess.run(["open", *map(str, generated_paths)])
 
     if generated:
-        print("Next step: python -m vinyl_labels print --test  (dry run)")
-        print("        or: python -m vinyl_labels print         (print)")
+        print(f"Next step: {command_hint('print --test')}  (dry run)")
+        print(f"        or: {command_hint('print')}         (print)")
     elif waiting_for_validation:
-        print("Next step: make edit  (review every track, then run make render again)")
+        print(f"Next step: {make_hint('edit')}  (review every track, then run {make_hint('render')} again)")
     return 0
 
 

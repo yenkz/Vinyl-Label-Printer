@@ -1,10 +1,12 @@
 """One predictable command-line front door for the project scripts."""
 
 import argparse
+import os
 import subprocess
 import sys
 
 from .paths import PROJECT_ROOT
+from .profiles import PROFILE_ENV, ProfileError, current_profile, load_profile
 
 COMMANDS = {
     "fetch": "vinyl_labels.commands.fetch_discogs",
@@ -18,23 +20,27 @@ COMMANDS = {
     "import": "vinyl_labels.commands.bpm_manual",
     "render": "vinyl_labels.commands.render_labels",
     "print": "vinyl_labels.commands.print_labels",
+    "profiles": "vinyl_labels.commands.profiles",
+    "backup": "vinyl_labels.commands.database",
+    "restore": "vinyl_labels.commands.database",
 }
 
 
-def run(command, arguments=()):
+def run(command, arguments=(), profile=None):
     """Run one existing command with this interpreter and return its status."""
     module = COMMANDS[command]
     extra = list(arguments)
-    if command in {"export", "import"}:
+    if command in {"export", "import", "backup", "restore"}:
         extra.insert(0, command)
     return subprocess.run(
         [sys.executable, "-m", module, *extra],
         cwd=PROJECT_ROOT,
         check=False,
+        env={**os.environ, PROFILE_ENV: (profile or current_profile()).id},
     ).returncode
 
 
-def run_workflow(arguments):
+def run_workflow(arguments, profile=None):
     parser = argparse.ArgumentParser(
         prog="python -m vinyl_labels workflow",
         description="Run every automatic label stage sequentially.",
@@ -64,7 +70,7 @@ def run_workflow(arguments):
 
     for command, stage_args in stages:
         print(f"\n==> {command}", flush=True)
-        status = run(command, stage_args)
+        status = run(command, stage_args, profile=profile) if profile else run(command, stage_args)
         if status:
             print(f"Workflow stopped: {command} exited with status {status}.", file=sys.stderr)
             return status
@@ -89,20 +95,21 @@ def main(arguments=None):
         prog="python -m vinyl_labels",
         description="Manage a Discogs-backed vinyl label workflow.",
     )
-    choices = sorted([*COMMANDS, "workflow", "check", "backup"])
+    choices = sorted([*COMMANDS, "workflow", "check"])
+    parser.add_argument("--profile", help="collection ID (default: mine); place before the command")
     parser.add_argument("command", choices=choices)
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args(arguments)
 
+    try:
+        profile = load_profile(args.profile) if args.profile is not None else current_profile()
+    except ProfileError as error:
+        parser.error(str(error))
+
     if args.command == "workflow":
-        return run_workflow(args.arguments)
+        print(f"Collection: {profile.name} ({profile.id})", flush=True)
+        return run_workflow(args.arguments, profile=profile)
     if args.command == "check":
         return run_checks()
-    if args.command == "backup":
-        if args.arguments:
-            parser.error("backup does not accept additional arguments")
-        from .db import backup_database
-
-        print(backup_database())
-        return 0
-    return run(args.command, args.arguments)
+    print(f"Collection: {profile.name} ({profile.id})", flush=True)
+    return run(args.command, args.arguments, profile=profile)

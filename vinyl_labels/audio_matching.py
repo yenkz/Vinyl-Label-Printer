@@ -5,6 +5,8 @@ the identity and duration policy can be tested independently of audio analysis.
 """
 
 import difflib
+import re
+import unicodedata
 
 # How much a candidate duration can differ from Discogs while still counting as
 # the same track: 20 seconds or 12%, whichever is larger.
@@ -34,7 +36,8 @@ COMPILATION_WORDS = {
     "teaser",
 }
 
-# Threshold for character-by-character partial title comparison.
+# Legacy threshold retained for callers of partial_similarity. Track identity
+# now requires the complete title instead of a partial/fuzzy word match.
 FUZZY_THRESHOLD = 0.75
 
 
@@ -102,12 +105,66 @@ def partial_similarity(first, second):
 
 
 def title_matches(track_title, candidate_title):
-    """Return whether a search-result title appears to name the requested track."""
-    target = words(track_title)
-    candidate_words = words(candidate_title)
-    if target and len(target & candidate_words) / len(target) >= 0.5:
-        return True
-    return partial_similarity(track_title, candidate_title) >= FUZZY_THRESHOLD
+    """Match the complete title, retaining short words, order, and numbers.
+
+    Artist/catalog prefixes and punctuation/spacing differences are allowed;
+    sharing one word or a fuzzy fragment is not evidence of track identity.
+    """
+    target = _identity_parts(track_title)
+    candidate_title = re.sub(r"\[[A-Za-z]+[- ]*\d+[A-Za-z0-9 -]*\]\s*$", "", candidate_title)
+    candidate = _identity_parts(candidate_title)
+    versions = {"remix", "edit", "dub", "rework", "bootleg"}
+    if (set(candidate) & versions) - set(target):
+        return False
+    if candidate == target:
+        return bool(target)
+    # Upload credits precede the title. Only known presentation suffixes may follow it.
+    suffixes = ([], ["original", "mix"], ["original"], ["official", "audio"], ["official", "video"], ["extended"])
+    for suffix in suffixes:
+        core = candidate[:-len(suffix)] if suffix else candidate
+        if suffix and candidate[-len(suffix):] != suffix:
+            continue
+        if core and "".join(core).endswith("".join(target)):
+            for start in range(len(core)):
+                if "".join(core[start:]) == "".join(target):
+                    return True
+    return False
+
+
+def _identity_parts(text):
+    if not isinstance(text, str):
+        return []
+    folded = unicodedata.normalize("NFKD", text or "")
+    clean = "".join(
+        character.lower() if character.isalnum() else " "
+        for character in folded if not unicodedata.combining(character)
+    )
+    return clean.split()
+
+
+def _contains_identity(target, candidate):
+    """Compare complete token spans, allowing e.g. Sugar Coated/Sugarcoated."""
+    wanted = "".join(target)
+    if not wanted:
+        return False
+    for start in range(len(candidate)):
+        span = ""
+        for part in candidate[start:]:
+            span += part
+            if span == wanted:
+                return True
+            if len(span) >= len(wanted):
+                break
+    return False
+
+
+def artist_matches(artist, *credits):
+    """Require a complete credited artist name, rather than one shared word."""
+    return any(
+        _contains_identity(_identity_parts(part), _identity_parts(credit))
+        for part in split_artists(artist)
+        for credit in credits
+    )
 
 
 def select_videos(candidates, artist, track_title, target_duration):
@@ -117,8 +174,6 @@ def select_videos(candidates, artist, track_title, target_duration):
     match title, artist, and duration. Rescue results match title and artist but
     differ in duration and are restricted to plausible single-track uploads.
     """
-    tokens = artist_tokens(artist)
-
     approved = []
     rescue = []
     for video in candidates:
@@ -131,7 +186,9 @@ def select_videos(candidates, artist, track_title, target_duration):
             continue
 
         channel = video.get("uploader") or video.get("channel") or ""
-        if tokens and not tokens & (words(video_title) | words(channel)):
+        if split_artists(artist) and not artist_matches(artist, video_title, channel):
+            continue
+        if seems_compilation(video_title):
             continue
 
         if target_duration:

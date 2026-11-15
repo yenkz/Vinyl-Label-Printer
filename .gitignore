@@ -10,3 +10,7 @@ covers/
 backups/
 .DS_Store
 .plans/
+collections/
+vinyl_labels.db-*
+
+.artifacts.lock

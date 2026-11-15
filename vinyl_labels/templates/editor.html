@@ -28,6 +28,10 @@
     display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap;
   }
   h1 { font-size: 17px; margin: 0; }
+  #collection-picker { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+  #collection { font: inherit; color: var(--ink); background: var(--card);
+    padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; max-width: 240px; }
+  #collection-owner { color: var(--muted); font-size: 12px; }
   #summary { color: var(--muted); font-size: 13px; }
   #controls { margin-left: auto; display: flex; gap: 12px; align-items: center; }
   #search {
@@ -118,6 +122,11 @@
 <body>
 <header>
   <h1>Vinyl BPM &amp; Key Editor</h1>
+  <div id="collection-picker">
+    <label for="collection">Collection</label>
+    <select id="collection" aria-label="Collection"></select>
+    <span id="collection-owner"></span>
+  </div>
   <span id="summary"></span>
   <div id="controls">
     <label class="chk"><input type="checkbox" id="onlyMissing"> only missing BPM</label>
@@ -131,15 +140,65 @@
 <div id="empty" hidden>Nothing to show for that filter.</div>
 
 <script>
+const collection = /* COLLECTION_CONTEXT */ null;
+document.title = collection.name + ' · Vinyl BPM & Key Editor';
+const collectionPicker = document.getElementById('collection');
+for (const profile of collection.profiles) {
+  const option = document.createElement('option');
+  option.value = profile.id;
+  option.textContent = profile.name;
+  option.selected = profile.id === collection.id;
+  collectionPicker.appendChild(option);
+}
+document.getElementById('collection-owner').textContent = collection.username
+  ? 'Discogs: ' + collection.username : '';
+const pendingSaves = new Set();
+async function api(path, options = {}) {
+  const request = fetch(path, { ...options, headers: {
+    ...options.headers, 'X-Collection-Id': collection.id, 'X-Editor-Session': collection.session,
+  }});
+  if (options.method === 'POST') pendingSaves.add(request);
+  try {
+    return await request;
+  } finally {
+    pendingSaves.delete(request);
+  }
+}
+collectionPicker.addEventListener('change', async () => {
+  collectionPicker.disabled = true;
+  const results = await Promise.allSettled([...pendingSaves]);
+  if (results.some(result => result.status === 'rejected' || !result.value.ok)) {
+    alert('A change could not be saved. Stay in this collection and try again.');
+    collectionPicker.value = collection.id;
+    collectionPicker.disabled = false;
+    return;
+  }
+  location.assign('/collections/' + encodeURIComponent(collectionPicker.value) + '/');
+});
 let data = { releases: [] };
 
 async function load() {
-  const r = await fetch('/api/data');
+  const r = await api('api/data');
+  if (!r.ok) {
+    document.getElementById('summary').textContent = 'Could not load this collection. Reload the page to reconnect.';
+    return;
+  }
   data = await r.json();
+  document.getElementById('collection-owner').textContent = data.collection.username
+    ? 'Discogs: ' + data.collection.username : '';
   render();
 }
 
+let renderDeferred = false;
+document.addEventListener('focusout', () => {
+  setTimeout(() => { if (renderDeferred) render(); }, 0);
+});
 function render() {
+  if (document.activeElement?.matches('#list input')) {
+    renderDeferred = true;
+    return;
+  }
+  renderDeferred = false;
   const query = document.getElementById('search').value.toLowerCase();
   const onlyMissing = document.getElementById('onlyMissing').checked;
   const onlyMissingKey = document.getElementById('onlyMissingKey').checked;
@@ -176,7 +235,7 @@ function render() {
     if (release.cover) {
       const im = document.createElement('img');
       im.className = 'cover';
-      im.src = '/covers/' + release.id + '.jpg';
+      im.src = 'covers/' + release.id + '.jpg';
       im.loading = 'lazy';
       im.alt = '';
       h.appendChild(im);
@@ -351,7 +410,7 @@ function render() {
 }
 
 async function approveUnknown(id, approved) {
-  const r = await fetch('/api/bpm-unknown', {
+  const r = await api('api/bpm-unknown', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id, approved }),
@@ -363,7 +422,7 @@ async function approveUnknown(id, approved) {
 }
 
 async function saveValue(id, bpm) {
-  const r = await fetch('/api/bpm', {
+  const r = await api('api/bpm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: id, bpm: bpm }),
@@ -382,7 +441,7 @@ async function saveValue(id, bpm) {
 }
 
 async function useSource(id, source) {
-  const r = await fetch('/api/source', {
+  const r = await api('api/source', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: id, source: source }),
@@ -416,7 +475,7 @@ async function onBpmChange(e) {
 
 async function onKeyChange(e) {
   const inp = e.target;
-  const r = await fetch('/api/key', {
+  const r = await api('api/key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: parseInt(inp.dataset.id), key: inp.value.trim() }),
@@ -444,7 +503,7 @@ async function onKeyChange(e) {
 }
 
 async function useKeySource(id, source) {
-  const r = await fetch('/api/key-source', {
+  const r = await api('api/key-source', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: id, source: source }),
@@ -463,10 +522,10 @@ async function useKeySource(id, source) {
 }
 
 async function confirmKey(id) {
-  const r = await fetch('/api/key-confirm', {
+  const r = await api('api/key-confirm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: id }),
+    body: JSON.stringify({ id: id, expected: data.releases.flatMap(r => r.tracks).find(t => t.id === id)?.key }),
   });
   if (!r.ok) return;
   for (const release of data.releases)
@@ -479,10 +538,10 @@ async function confirmKey(id) {
 }
 
 async function confirmTrack(id) {
-  const r = await fetch('/api/confirm', {
+  const r = await api('api/confirm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: id }),
+    body: JSON.stringify({ id: id, expected: data.releases.flatMap(r => r.tracks).find(t => t.id === id)?.bpm }),
   });
   if (!r.ok) return;
   for (const release of data.releases)

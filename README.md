@@ -84,6 +84,7 @@ make spotify     # new records only (optional)
 make analyze     # missing BPMs or keys on new records only
 make edit        # Review and validate BPM/key
 make render      # create/update labels after every track's BPM review
+make render dry=1 # preview new/updated/unchanged/blocked decisions without changes
 make print       # Print pending labels
 ```
 
@@ -100,6 +101,77 @@ There is also one consistent command-line front door. For example,
 `python -m vinyl_labels fetch --all`, or `python -m vinyl_labels render aphex`.
 Run `make check` for software tests and `make print-test` for the printer dry run.
 Run `make backup` whenever you want an additional manual database snapshot.
+
+### Separate collections for friends
+
+Your existing collection is the default profile, `mine` (shown as **My collection**).
+Its database, covers, pending labels, and printed history keep their existing paths.
+Commands without `--profile` continue to use your collection.
+
+Add a friend with their Discogs **personal access token** (not an application consumer
+key). On macOS, this command prompts privately for the token and saves it in Keychain:
+
+```sh
+.venv/bin/python -m vinyl_labels profiles add alex --name "Alex" --username THEIR_DISCOGS_USERNAME
+```
+
+The token is checked against the supplied username before the profile is created.
+Never replace your own `DISCOGS_USER_TOKEN` to import a friend's collection.
+To use a token from `.env` instead, add a separate variable such as
+`DISCOGS_ALEX_TOKEN`, then reference its **name**:
+
+```sh
+.venv/bin/python -m vinyl_labels profiles add alex --name "Alex" --username THEIR_DISCOGS_USERNAME --token-env DISCOGS_ALEX_TOKEN
+```
+
+Run every stage against that collection using `profile=alex` with Make, or
+`--profile alex` **before the command** in the CLI:
+
+```sh
+make profiles                    # list collections
+make todo profile=alex           # fetch → enrich → analyze → render
+make edit profile=alex           # review BPM and key
+make print-test profile=alex     # preview the pending print job
+make print profile=alex          # print Alex's pending labels
+make backup profile=alex         # snapshot only Alex's database
+
+.venv/bin/python -m vinyl_labels --profile alex fetch
+.venv/bin/python -m vinyl_labels --profile alex render
+.venv/bin/python -m vinyl_labels --profile alex export
+```
+
+Each friend's data lives in `collections/<profile>/`: `collection.db`, `covers/`,
+`labels_output/` (including `printed/` and `obsolete/`), `backups/`, and
+`bpm_pending.csv`. Analysis, manual approvals, progress, and print history are independent,
+even when you both own the same release. All collection storage is excluded from Git.
+`profile.json` stores the display name, Discogs username, and credential reference;
+tokens are excluded from databases, profile files, CSV exports, and database backups.
+Printer settings and label templates are shared.
+
+The editor has a **Collection** selector. Each tab uses its own collection URL, and
+switching waits for pending saves; changing tabs or collections cannot redirect a
+save or an existing CLI workflow. Restart the editor to discover profiles added while
+it was open. A stale tab after a server restart must be reloaded before saving.
+
+Each database is bound to its profile and, on the first fetch, to its Discogs account.
+Later syncs reject another account before importing or removing records. Optionally
+set `DISCOGS_USERNAME` in `.env` to check your default account even on its first fetch.
+Existing databases receive an automatic backup before the profile migration.
+Unknown profile IDs fail instead of falling back to your collection. Exported CSVs
+include a profile ID and are rejected by other collections; legacy CSVs without that
+column remain usable only with `mine`.
+
+Replace a Keychain token with:
+
+```sh
+.venv/bin/python -m vinyl_labels profiles token alex
+```
+
+For environment credentials, update the profile's token variable in `.env`.
+Keychain credentials are scoped to this project directory and profile; if you move
+the project, save the token again with `profiles token`. This version imports the
+token owner's collection. OAuth connections and copying analysis between collections
+are future enhancements.
 
 The same workflow is available through the package CLI:
 
@@ -134,9 +206,20 @@ Notes:
   you entered or previously confirmed manually is never overwritten. Beatport's
   key is saved alongside the BPM whenever it is available.
 - Step 3 (Bandcamp) fills in what Discogs is missing — cover and durations —
-  by searching the album with Bandcamp search API. For underground vinyls and
-  small labels, it's often the only source that has them. Bandcamp doesn't publish
-  BPM or key.
+  by searching the album with Bandcamp search API, then searching individual
+  tracks for durations still missing. Track matches require the complete title
+  and a credited artist, including short words and numbers; conflicting durations
+  are left blank. Cover art comes only from a matching album. An album miss means
+  **no matching album found**, even if individual tracks are available. Use
+  `make bandcamp full=1` to retry earlier misses. Bandcamp doesn't publish BPM or key.
+  Album discovery also tries simplified titles and catalog numbers, then verifies
+  the actual release page. Label-owned pages can credit the artist in their title;
+  `EP`/`E.P.` and `&`/`and` differences are accepted for albums. Physical-only
+  listings without track durations are reported explicitly and left unfilled.
+  Requests are paced individually. HTTP 429 responses honor `Retry-After` and
+  use bounded backoff retries; persistent rate limits stop the run with completed
+  updates saved. Resume with `make bandcamp` without `full=1`: unfinished records
+  remain pending even when the interrupted run was a full refresh.
 - Step 4 (Spotify, optional) is the final fallback: cover, durations, and ISRC
   still missing. It checks the complete release first, then searches each track
   whose duration is still blank; this catches singles and compilation appearances
@@ -147,7 +230,10 @@ Notes:
 - Step 5 is the **audio-analysis fallback**: searches each track without BPM or key on
   Bandcamp, YouTube, or SoundCloud (in that order), verifying the duration matches
   Discogs', downloads the audio to a temp folder, measures it locally, and deletes
-  it. Takes roughly 30s or more per track and can be stopped with Ctrl+C and
+  it. The complete title and artist name must match; punctuation and spacing may
+  differ, but one shared word is insufficient. Detector agreement confirms the
+  audio measurement, not the identity of the song. Takes roughly 30s or more per
+  track and can be stopped with Ctrl+C and
   resumed later. If
   YouTube enters anti-bot mode ("Sign in to confirm you're not a bot"), the script
   continues on SoundCloud only; YouTube unblocks itself in a few hours, or immediately
@@ -162,8 +248,10 @@ Notes:
   the number is reliable; if not — the classic error of measuring 89 when the real
   tempo is 134 — the track is marked as *questionable* and in step 6 you resolve
   it with a click, with the other candidate right there as a button.
-  Musical key is measured over the **complete track** with Essentia's EDM-specific
-  `bgate` profile and a separate librosa harmonic-chroma classifier. Exact agreement
+  Musical key is measured over the **complete track**, decoded to mono WAV with
+  FFmpeg for Essentia's EDM-specific `bgate` profile and a separate librosa
+  harmonic-chroma classifier. This supports downloaded WebM/M4A audio without
+  librosa's removed `audioread` fallback. Exact agreement
   is accepted; disagreement or a single-detector result is highlighted for review,
   with both candidates and detector scores visible in `make edit`. Automatic key
   selection always uses Beatport first, then Essentia when Beatport has no key, and
@@ -258,9 +346,7 @@ labels_output/obsolete/ -> archived stale pending labels (never printed)
 
 The database enables foreign-key checks, WAL concurrency, schema-versioned
 migrations, and value guards automatically. Before a pending migration is
-applied, it creates one SQLite-consistent backup in `backups/`. To restore one,
-stop all project commands, keep the current database as a separate copy, and
-copy the selected backup to `vinyl_labels.db`.
+applied, it creates one SQLite-consistent backup in `backups/`. To restore one, stop the editor and all workflow commands, then use `make restore file=backups/SNAPSHOT.db`. Restore first saves the current database automatically.
 
 ## Common issues
 
@@ -296,3 +382,74 @@ copy the selected backup to `vinyl_labels.db`.
   with Shazam, Tunebat, or your ear. Also watch out for automatic BPM in
   electronic music: sometimes they're double or half the real tempo (70
   instead of 140).
+
+## Pipeline consistency
+
+Beatport matching requires normalized artist and recording titles; ambiguous near-equal
+candidates remain unmatched. Spotify album matches still validate each credited track
+artist. Audio searches reject longer song-title suffixes such as “Make Me Feel” for
+“Make Me”. Conservative misses can be reviewed manually.
+
+Audio measurements cannot replace BPM/key values entered while analysis was running.
+Confirmation requests include the displayed value and reject a changed value. Keys
+selected or confirmed by a person retain that approval independently of the detector
+source, so a later Beatport run preserves the choice. Old detector-source approvals
+cannot reliably be distinguished from automatic agreement; select them again to record
+an explicit human preference after upgrading.
+
+Full Beatport, Spotify and audio refreshes retain unfinished work across failures;
+resume using the ordinary command. Partial audio measurements save the successful
+field and leave the remaining field eligible for retry. Such runs return a nonzero
+status so the workflow does not hide unfinished analysis.
+
+Rendering and printing share a per-collection lock, held through physical confirmation.
+Finish or cancel a print run before rendering again. Direct CLI printing checks PNG
+pixels against current database-backed rendering, including another check before each
+job. Stale images are rejected; regenerate them with `make render`. A question mark
+after a Camelot key means the detectors disagreed and the key still needs review.
+The editor defers table redraws while a track input has focus.
+
+The next normal database-opening command automatically backs up and migrates to schema
+10. Printed history is retained. These changes do not retroactively validate metadata
+or resolve the collection's missing durations and keys.
+
+## Database backup and restore
+
+```sh
+make backup                         # create a consistent snapshot
+make backup list=1                  # list snapshots, newest first
+make backup dir="/path/to/backup"   # optionally save on another drive
+make restore file="backups/SNAPSHOT.db"
+
+# Friends use their own database and backup directory:
+make backup profile=alex
+make backup list=1 profile=alex
+make restore profile=alex file="collections/alex/backups/SNAPSHOT.db"
+```
+
+Stop the editor and other collection commands before restoring. Restore validates
+SQLite integrity, foreign keys, supported schema, collection ID and known Discogs
+account before changing data. It creates a safety snapshot of the current database,
+then restores using a SQLite transaction that handles WAL files. Render/print jobs
+are locked out during restoration. A missing database can be recreated from a valid
+snapshot. If the current database is corrupt enough that its safety backup fails,
+restore stops without replacing it; preserve the damaged files separately first.
+Restart the editor afterwards and run `make render` before printing.
+
+Older snapshots without collection identity require explicit trust and are accepted
+only for the default collection: `make restore file="backups/OLD.db" legacy=1`.
+Use this only for a snapshot you know belongs to your collection.
+
+Equivalent CLI commands:
+
+```sh
+.venv/bin/python -m vinyl_labels backup
+.venv/bin/python -m vinyl_labels backup --list
+.venv/bin/python -m vinyl_labels backup --output-dir "/path/to/backup"
+.venv/bin/python -m vinyl_labels restore "backups/SNAPSHOT.db"
+```
+
+These snapshots contain database records, approvals, provenance and workflow state.
+Covers, rendered labels, physical print history, `.env`, and Keychain credentials
+are separate files/settings and are not included or rolled back. Keep an off-device
+copy of the collection folder as well if you need complete disaster recovery.

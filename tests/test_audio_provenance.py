@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
-from vinyl_labels.commands import analyze_bpm, audit_bpm
+from vinyl_labels.commands import analyze_bpm, audit_bpm, enrich_bandcamp
 
 
 class FakeYoutubeDL:
@@ -35,6 +35,14 @@ class FailingYoutubeDL(FakeYoutubeDL):
 
 
 class AnalyzeTrackProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        sleeper = patch.object(enrich_bandcamp.time, "sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+        pacer = patch.object(enrich_bandcamp, "_request_pacer", enrich_bandcamp._RequestPacer())
+        pacer.start()
+        self.addCleanup(pacer.stop)
+
     def analyze_platform(self, platform):
         display = {
             "bandcamp": "Bandcamp",
@@ -160,9 +168,9 @@ class AnalyzeTrackProvenanceTests(unittest.TestCase):
 
     def test_bandcamp_query_and_page_failures_are_retryable(self):
         with patch.object(
-            analyze_bpm.requests,
+            enrich_bandcamp.requests,
             "post",
-            side_effect=analyze_bpm.requests.ConnectionError("offline"),
+            side_effect=enrich_bandcamp.requests.ConnectionError("offline"),
         ):
             with self.assertRaises(analyze_bpm.AudioProviderError):
                 analyze_bpm.search_bandcamp("Artist", "Track", 300)
@@ -182,7 +190,7 @@ class AnalyzeTrackProvenanceTests(unittest.TestCase):
             }
         }
         with (
-            patch.object(analyze_bpm.requests, "post", return_value=response),
+            patch.object(enrich_bandcamp.requests, "post", return_value=response),
             patch.object(analyze_bpm, "YoutubeDL", FailingYoutubeDL),
         ):
             with self.assertRaises(analyze_bpm.AudioProviderError):
@@ -220,6 +228,8 @@ def create_database(path):
             detail TEXT,
             UNIQUE(track_id, source)
         );
+        CREATE TABLE refresh_queue (release_id INTEGER, step TEXT, PRIMARY KEY(release_id,step));
+        CREATE TABLE refresh_track_queue (track_id INTEGER, step TEXT, PRIMARY KEY(track_id,step));
         CREATE TABLE workflow_steps (
             release_id INTEGER NOT NULL,
             step TEXT NOT NULL,

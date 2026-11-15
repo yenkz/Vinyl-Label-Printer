@@ -27,6 +27,32 @@ class QueryMatchingTests(unittest.TestCase):
         )
         self.assertFalse(audio_matching.title_matches("Sugar Coated", "Other Song"))
 
+    def test_titles_keep_short_words_numbers_and_the_complete_name(self):
+        for wanted, candidate in (
+            ("Lost World", "Lost In A Groove"),
+            ("Lost World", "World"),
+            ("So Long", "Long Way Home"),
+            ("Mode 7", "Mode 8"),
+            ("Mode 7", "Mode 70"),
+            ("Echoes", "Echoes (Someone Remix)"),
+            ("Go", "Going"),
+        ):
+            with self.subTest(wanted=wanted, candidate=candidate):
+                self.assertFalse(audio_matching.title_matches(wanted, candidate))
+        for wanted, candidate in (
+            ("So Long ", "Tom Carruthers - So Long [EYA022]"),
+            ("Mode 7", "Tom Carruthers - Mode7"),
+            ("Étienne", "Artist - Etienne"),
+            ("Track", "Artist - Track (Original Mix)"),
+        ):
+            with self.subTest(wanted=wanted, candidate=candidate):
+                self.assertTrue(audio_matching.title_matches(wanted, candidate))
+
+    def test_artist_matching_requires_the_full_name(self):
+        self.assertFalse(audio_matching.artist_matches("Tom Carruthers", "Tom Someone"))
+        self.assertFalse(audio_matching.artist_matches("Tom Carruthers", "Someone Carruthers"))
+        self.assertTrue(audio_matching.artist_matches("B.Love / Jhobei", "Jhobei"))
+
 
 class VideoSelectionTests(unittest.TestCase):
     def test_candidates_are_filtered_and_sorted_without_admitting_compilations(self):
@@ -96,6 +122,21 @@ class VideoSelectionTests(unittest.TestCase):
 
         self.assertEqual(approved, [plausible])
         self.assertEqual(rescues, [])
+
+    def test_no_duration_does_not_admit_wrong_titles_artists_or_release_previews(self):
+        for title, uploader in (
+            ("Tom Carruthers - Lost In A Groove", "Tom Carruthers"),
+            ("Tom Someone - Lost World", "Tom Someone"),
+            ("Tom Carruthers - Lost World EP Preview", "Tom Carruthers"),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    audio_matching.select_videos(
+                        [{"title": title, "uploader": uploader, "duration": 300}],
+                        "Tom Carruthers", "Lost World", None,
+                    ),
+                    ([], []),
+                )
 
 
 class CompatibilityExportTests(unittest.TestCase):

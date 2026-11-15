@@ -149,8 +149,8 @@ class EditorApiTests(unittest.TestCase):
         self.assertEqual(edit_bpm.read_data()["releases"][0]["tracks"][1]["unknown_approved"], 0)
 
     def test_confirm_endpoints_clear_alternatives_and_preserve_sources(self):
-        bpm_handler = self.request("/api/confirm", {"id": 10})
-        key_handler = self.request("/api/key-confirm", {"id": 10})
+        bpm_handler = self.request("/api/confirm", {"id": 10, "expected": 120})
+        key_handler = self.request("/api/key-confirm", {"id": 10, "expected": "Am"})
 
         bpm_handler.send_error.assert_not_called()
         key_handler.send_error.assert_not_called()
@@ -182,7 +182,11 @@ class EditorApiTests(unittest.TestCase):
         handler.path = "/"
         handler.respond = Mock()
         edit_bpm.Handler.do_GET(handler)
-        handler.respond.assert_called_once_with(edit_bpm.PAGE, "text/html")
+        handler.respond.assert_called_once()
+        page, content_type = handler.respond.call_args.args
+        self.assertEqual(content_type, "text/html")
+        self.assertIn('"name": "My collection"', page)
+        self.assertNotIn("/* COLLECTION_CONTEXT */ null", page)
 
 
 class ManualCsvTests(unittest.TestCase):

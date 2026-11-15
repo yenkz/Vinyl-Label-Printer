@@ -43,8 +43,9 @@ Key is also measured with TWO detectors. Essentia's EDM-oriented ``bgate``
 profile is the primary estimate; librosa independently compares the track's
 harmonic CQT chroma against major/minor key profiles. Exact agreement is saved
 as confirmed. A disagreement or single-detector result is saved for review with
-the alternative visible in the editor. Key uses the complete downloaded track;
-the 60-second middle excerpt remains specific to BPM.
+the alternative visible in the editor. Key uses the complete downloaded track,
+decoded to mono WAV with FFmpeg for both detectors; the 60-second middle excerpt
+remains specific to BPM.
 
 Since tempo detectors sometimes return double or half, the result is adjusted
 to the typical club music range (88–176). If your collection is different
@@ -71,11 +72,11 @@ from pathlib import Path
 import imageio_ffmpeg
 import librosa
 import numpy as np
-import requests
 from yt_dlp import YoutubeDL
 
 from vinyl_labels import audio_matching as _audio_matching
 from vinyl_labels import config
+from vinyl_labels.commands.enrich_bandcamp import BandcampError, search_track_candidates
 from vinyl_labels.common import fit_to_range, format_duration, normalize_key, parse_duration
 from vinyl_labels.db import (
     get_connection,
@@ -85,6 +86,7 @@ from vinyl_labels.db import (
     record_bpm_source,
     record_key_source,
 )
+from vinyl_labels.profiles import command_hint
 
 # Compatibility exports: these names historically lived in this command module.
 COMPILATION_WORDS = _audio_matching.COMPILATION_WORDS
@@ -110,9 +112,6 @@ TOLERANCE_BPM = 2.5
 DEFAULT_PACE_SECONDS = 3.0
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-
-# Public API (no key) used by bandcamp.com's search engine.
-BANDCAMP_SEARCH_API = "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic"
 
 # Where to search for audio, in order, after trying Bandcamp.
 # If YouTube enters anti-bot mode or doesn't have the track,
@@ -269,43 +268,11 @@ def search_bandcamp(artist, title, target_duration, catno=None):
     (bandcamp.com search doesn't include it) to confirm it's the right track
     before downloading audio.
     """
-    queries = build_queries(artist, title, catno)
-    tokens = artist_tokens(artist)
-
-    candidates = []
-    seen = set()
     failures = []
-    for query in queries:
-        try:
-            resp = requests.post(
-                BANDCAMP_SEARCH_API,
-                json={
-                    "search_text": query,
-                    "search_filter": "track",
-                    "full_page": False,
-                    "fan_id": None,
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-            results = resp.json().get("auto", {}).get("results") or []
-            if not isinstance(results, list):
-                raise TypeError("results is not a list")
-        except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
-            failures.append(summarize_error(error))
-            continue
-
-        for r in results:
-            if r.get("type") != "t" or not r.get("item_url_path"):
-                continue
-            if r["item_url_path"] in seen:
-                continue
-            seen.add(r["item_url_path"])
-            if not title_matches(title, r.get("name", "")):
-                continue
-            if tokens and not tokens & words(r.get("band_name", "")):
-                continue
-            candidates.append(r)
+    try:
+        candidates = search_track_candidates(artist, title, catno)
+    except BandcampError as error:
+        raise AudioProviderError(str(error)) from error
 
     rescue = []
     for candidate in candidates[:3]:
@@ -322,6 +289,11 @@ def search_bandcamp(artist, title, target_duration, catno=None):
         dur = info.get("duration")
         if not dur:
             failures.append("Bandcamp track metadata has no duration")
+            continue
+        if not title_matches(title, info.get("track") or info.get("title")):
+            continue
+        if (split_artists(artist) and info.get("artist")
+                and not _audio_matching.artist_matches(artist, info["artist"])):
             continue
         video = {
             "title": info.get("title") or f"{candidate.get('band_name', '')} - {candidate.get('name', '')}",
@@ -476,8 +448,18 @@ def measure_key_librosa(audio_path):
 
 def measure_key(audio_path):
     """Runs both key detectors, preferring Essentia over librosa."""
-    key_es, strength_es = measure_key_essentia(audio_path)
-    key_lr, strength_lr = measure_key_librosa(audio_path)
+    # Downloads may be WebM or M4A, which SoundFile cannot decode. Convert the
+    # complete track once so both detectors use the same samples without
+    # librosa's removed audioread fallback. Keep this separate from the BPM clip.
+    with tempfile.TemporaryDirectory(prefix="vinyl-key-") as directory:
+        wav = Path(directory) / "track.wav"
+        subprocess.run(
+            [FFMPEG, "-y", "-loglevel", "error", "-i", str(audio_path),
+             "-vn", "-ac", "1", "-ar", "22050", "-c:a", "pcm_f32le", str(wav)],
+            check=True,
+        )
+        key_es, strength_es = measure_key_essentia(wav)
+        key_lr, strength_lr = measure_key_librosa(wav)
     estimates = []
     if key_es:
         estimates.append(KeySourceEstimate("essentia", key_es, strength_es))
@@ -674,6 +656,10 @@ def main(arguments=None):
     init_db()
     conn = get_connection()
     cursor = conn.cursor()
+    if process_all:
+        conn.execute("INSERT OR IGNORE INTO refresh_queue SELECT release_id, 'analyze' FROM releases")
+        conn.execute("INSERT OR IGNORE INTO refresh_track_queue SELECT id, 'analyze' FROM tracks")
+        conn.commit()
     cursor.execute(
         """
         SELECT tracks.id, tracks.release_id, tracks.title, tracks.duration_display,
@@ -683,7 +669,7 @@ def main(arguments=None):
         FROM tracks
         JOIN releases ON releases.release_id = tracks.release_id
         WHERE (tracks.bpm IS NULL OR tracks.key IS NULL)
-          AND (? OR (
+          AND (? OR EXISTS (SELECT 1 FROM refresh_track_queue q WHERE q.track_id = tracks.id AND q.step = 'analyze') OR (
               NOT EXISTS (
                   SELECT 1 FROM workflow_steps
                   WHERE workflow_steps.release_id = releases.release_id
@@ -707,7 +693,7 @@ def main(arguments=None):
     candidate_releases = {
         row["release_id"]
         for row in cursor.execute(
-            "SELECT release_id FROM releases WHERE ?"
+            "SELECT release_id FROM releases WHERE (? OR EXISTS (SELECT 1 FROM refresh_queue q WHERE q.release_id = releases.release_id AND q.step = 'analyze'))"
             " OR NOT EXISTS (SELECT 1 FROM workflow_steps"
             "                WHERE workflow_steps.release_id = releases.release_id"
             "                  AND step = 'analyze')",
@@ -769,7 +755,7 @@ def main(arguments=None):
             if need_bpm and result.bpm is not None:
                 cursor.execute(
                     "UPDATE tracks SET bpm = ?, bpm_source = ?,"
-                    " bpm_alt = ?, bpm_needs_review = ?, bpm_verified = 0 WHERE id = ?",
+                    " bpm_alt = ?, bpm_needs_review = ?, bpm_verified = 0 WHERE id = ? AND bpm IS NULL",
                     (
                         result.bpm,
                         source.platform,
@@ -795,7 +781,7 @@ def main(arguments=None):
                 cursor.execute(
                     "UPDATE tracks SET key = ?, key_source = ?, key_alt = ?,"
                     " key_needs_review = ?, key_verified = ?, key_strength = ?"
-                    " WHERE id = ?",
+                    " WHERE id = ? AND key IS NULL",
                     (
                         result.key,
                         result.key_source or "audio",
@@ -834,6 +820,11 @@ def main(arguments=None):
             else:
                 print(f"{label}\n   -> {source.detail}")
 
+            if updates and ((need_bpm and result.bpm is None) or (need_key and result.key is None)):
+                errors += 1
+                conn.commit()
+                continue
+            conn.execute("DELETE FROM refresh_track_queue WHERE track_id = ? AND step = 'analyze'", (row["id"],))
             attempted.add(row["id"])
             mark_track_workflow_step(conn, row["id"], "analyze")
             conn.commit()
@@ -855,11 +846,11 @@ def main(arguments=None):
     print(f"BPM measured: {bpm_found} ({bpm_doubtful} need review).")
     print(f"Keys measured: {keys_found} ({keys_doubtful} need review).")
     if bpm_doubtful or keys_doubtful:
-        print("Review detector disagreements: python -m vinyl_labels edit")
+        print(f"Review detector disagreements: {command_hint('edit')}")
     else:
         print("The detectors agreed on every locally measured key.")
     if bpm_found:
-        print("Validate fallback BPMs with: python -m vinyl_labels edit")
+        print(f"Validate fallback BPMs with: {command_hint('edit')}")
     if interrupted:
         return 130
     return 1 if errors else 0

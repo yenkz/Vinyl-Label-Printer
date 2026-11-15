@@ -29,15 +29,25 @@ fetch_discogs nor automatic searchers overwrite them.
 import argparse
 import json
 import re
+import secrets
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from vinyl_labels import config
 from vinyl_labels.common import normalize_key, to_camelot
 from vinyl_labels.db import get_connection, init_db, record_bpm_source, record_key_source
 from vinyl_labels.paths import TEMPLATES_DIR, project_path
+from vinyl_labels.profiles import (
+    ProfileError,
+    current_profile,
+    list_profiles,
+    load_profile,
+    request_profile,
+    use_profile,
+)
 
 COVERS_DIR = project_path(config.COVERS_DIR)
 
@@ -128,8 +138,14 @@ def read_data():
                     "tracks": tracks,
                 }
             )
+    collection = current_profile().public_info()
+    identity = conn.execute(
+        "SELECT discogs_username FROM collection_identity WHERE singleton = 1"
+    ).fetchone()
+    if identity and identity["discogs_username"]:
+        collection["username"] = identity["discogs_username"]
     conn.close()
-    return {"releases": releases}
+    return {"releases": releases, "collection": collection}
 
 
 def save_bpm(track_id, bpm):
@@ -190,7 +206,7 @@ def save_key(track_id, key):
     conn = get_connection()
     cursor = conn.execute(
         "UPDATE tracks SET key = ?, key_source = ?, key_alt = NULL,"
-        " key_needs_review = 0, key_verified = ?, key_strength = NULL WHERE id = ?",
+        " key_needs_review = 0, key_verified = ?, key_human_approved = 1, key_strength = NULL WHERE id = ?",
         (key, "manual" if key is not None else None, int(key is not None), track_id),
     )
     if cursor.rowcount != 1:
@@ -222,7 +238,7 @@ def use_key_source(track_id, source):
         return None
     cursor = conn.execute(
         "UPDATE tracks SET key = ?, key_source = ?, key_alt = NULL,"
-        " key_needs_review = 0, key_verified = 1, key_strength = ? WHERE id = ?",
+        " key_needs_review = 0, key_verified = 1, key_human_approved = 1, key_strength = ? WHERE id = ?",
         (row["key"], source, row["strength"], track_id),
     )
     if cursor.rowcount != 1:
@@ -234,13 +250,13 @@ def use_key_source(track_id, source):
     return row["key"]
 
 
-def confirm_key(track_id):
+def confirm_key(track_id, expected=None):
     """Confirms the currently selected automatic key."""
     conn = get_connection()
     cursor = conn.execute(
         "UPDATE tracks SET key_alt = NULL, key_needs_review = 0,"
-        " key_verified = 1 WHERE id = ? AND key IS NOT NULL",
-        (track_id,),
+        " key_verified = 1, key_human_approved = 1 WHERE id = ? AND key IS NOT NULL AND (? IS NULL OR key = ?)",
+        (track_id, expected, expected),
     )
     confirmed = cursor.rowcount == 1
     conn.commit()
@@ -262,14 +278,14 @@ def approve_unknown_bpm(track_id, approved):
     return updated
 
 
-def confirm_bpm(track_id):
+def confirm_bpm(track_id, expected=None):
     """The user reviewed the track and the saved BPM is fine: it becomes
     validated (the source stays as it was)."""
     conn = get_connection()
     cursor = conn.execute(
         "UPDATE tracks SET bpm_alt = NULL, bpm_needs_review = 0,"
-        " bpm_verified = 1 WHERE id = ? AND bpm IS NOT NULL",
-        (track_id,),
+        " bpm_verified = 1 WHERE id = ? AND bpm IS NOT NULL AND (? IS NULL OR bpm = ?)",
+        (track_id, expected, expected),
     )
     confirmed = cursor.rowcount == 1
     conn.commit()
@@ -284,19 +300,65 @@ class Handler(BaseHTTPRequestHandler):
     def respond(self, body, content_type="application/json"):
         self.send_response(200)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body.encode("utf-8"))
 
     def do_GET(self):
+        self.dispatch_collection(self.get_collection)
+
+    def do_POST(self):
+        self.dispatch_collection(self.post_collection)
+
+    def dispatch_collection(self, action):
+        """Bind every request to its URL, never a mutable server-wide selection."""
+        if not getattr(getattr(self, "server", None), "collection_routes", False):
+            # Also permits direct handler tests of the existing editor functions.
+            return action()
+        path = urlsplit(self.path).path
+        if self.command == "GET" and path == "/":
+            self.send_response(302)
+            self.send_header("Location", f"/collections/{self.server.launch_profile.id}/")
+            self.end_headers()
+            return
+        match = re.fullmatch(r"/collections/([a-z][a-z0-9_-]{0,47})(/.*)", path)
+        if not match:
+            self.send_error(404)
+            return
+        try:
+            profile = load_profile(match[1])
+            self.path = match[2]
+            if self.path.startswith("/api/") and (
+                self.headers.get("X-Collection-Id") != profile.id
+                or self.headers.get("X-Editor-Session") != self.server.editor_session
+            ):
+                self.send_error(409, "Editor session or collection changed. Reload this page.")
+                return
+            with use_profile(profile):
+                if self.path.startswith("/api/"):
+                    init_db()
+                action()
+        except ProfileError as error:
+            self.send_error(409, str(error))
+
+    def get_collection(self):
         if self.path == "/":
-            self.respond(PAGE, "text/html")
+            context = {
+                **current_profile().public_info(),
+                "profiles": [profile.public_info() for profile in list_profiles()],
+                "session": getattr(getattr(self, "server", None), "editor_session", ""),
+            }
+            # Prevent names containing HTML from terminating the script element.
+            encoded = json.dumps(context).replace("<", "\\u003c")
+            self.respond(PAGE.replace("/* COLLECTION_CONTEXT */ null", encoded), "text/html")
         elif self.path == "/api/data":
             self.respond(json.dumps(read_data()))
         elif re.fullmatch(r"/covers/\d+\.jpg", self.path):
             # Serves the covers downloaded by enrich_spotify.py. The pattern
             # only accepts "/covers/<number>.jpg", so there's no risk of
             # someone requesting other files on the machine.
-            file = COVERS_DIR / Path(self.path).name
+            directory = current_profile().root / "covers" if request_profile() else COVERS_DIR
+            file = directory / Path(self.path).name
             if file.exists():
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
@@ -308,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def do_POST(self):
+    def post_collection(self):
         if self.path not in (
             "/api/bpm",
             "/api/confirm",
@@ -320,8 +382,10 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length", 0))
         try:
+            length = int(self.headers.get("Content-Length", 0))
+            if length < 0 or length > 16_384:
+                raise ValueError
             request = json.loads(self.rfile.read(length))
             track_id = int(request["id"])
         except (TypeError, ValueError, KeyError, json.JSONDecodeError):
@@ -362,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/key-confirm":
-            if not confirm_key(track_id):
+            if "expected" not in request or request["expected"] is None or not confirm_key(track_id, request["expected"]):
                 self.send_error(404)
                 return
             self.respond(json.dumps({"ok": True}))
@@ -382,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/confirm":
-            if not confirm_bpm(track_id):
+            if "expected" not in request or request["expected"] is None or not confirm_bpm(track_id, request["expected"]):
                 self.send_error(404)
                 return
         else:
@@ -406,23 +470,29 @@ def main(arguments=None):
         prog="python -m vinyl_labels edit",
         description="Open the local BPM and key editor.",
     )
-    parser.parse_args(arguments)
+    parser.add_argument("--port", type=int, default=PORT, help="local editor port (0 chooses a free port)")
+    parser.add_argument("--no-browser", action="store_true", help="do not open a browser automatically")
+    args = parser.parse_args(arguments)
     init_db()
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     except OSError:
         print(
-            f"Port {PORT} is already in use: the editor is probably already\n"
+            f"Port {args.port} is already in use: the editor is probably already\n"
             f"open in another terminal (or was left running from before).\n"
-            f"Go to http://localhost:{PORT} — and if you just updated the\n"
+            f"Go to http://localhost:{args.port} — and if you just updated the\n"
             f"project, close that one with Ctrl+C and run this again."
         )
         return 1
-    url = f"http://localhost:{PORT}"
+    server.collection_routes = True
+    server.launch_profile = current_profile()
+    server.editor_session = secrets.token_urlsafe(24)
+    url = f"http://localhost:{server.server_port}/collections/{server.launch_profile.id}/"
     print(f"BPM & key editor open at {url}")
     print("(if it didn't open on its own, go to that address in your browser)")
     print("To stop: Ctrl+C\n")
-    threading.Timer(0.6, webbrowser.open, [url]).start()
+    if not args.no_browser:
+        threading.Timer(0.6, webbrowser.open, [url]).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

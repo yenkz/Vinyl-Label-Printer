@@ -41,7 +41,6 @@ import requests
 
 from vinyl_labels.common import (
     fit_to_range,
-    looks_similar,
     normalize,
     normalize_key,
     parse_duration,
@@ -54,6 +53,7 @@ from vinyl_labels.db import (
     record_bpm_source,
     record_key_source,
 )
+from vinyl_labels.profiles import command_hint
 
 BEATPORT_API = "https://api.beatport.com/v4"
 BEATPORT_EMBED = "https://embed.beatport.com/"
@@ -208,12 +208,12 @@ def search_beatport(artist, title, target_duration):
         # "Original Mix" adds nothing; any other mix is part of the
         # title ("Concrete Jungle (Juaan Remix)").
         full_title = name if mix.lower() in ("", "original mix", "original") else f"{name} ({mix})"
-        if not looks_similar(full_title, title):
+        if normalize(full_title) != normalize(title):
             continue
 
         if not is_various:
             names = [a.get("name", "") for a in track.get("artists") or []]
-            if not any(looks_similar(n, artist, threshold=0.8) for n in names):
+            if not any(normalize(n) == normalize(part) for n in names for part in artist.split(" / ")):
                 continue
 
         track_duration = (track.get("length_ms") or 0) / 1000
@@ -231,7 +231,10 @@ def search_beatport(artist, title, target_duration):
 
     if not best:
         return None
-    return min(best, key=lambda pair: pair[0])[1]
+    best.sort(key=lambda pair: pair[0])
+    if len(best) > 1 and best[1][0] - best[0][0] < 2 and best[1][1].get("id") != best[0][1].get("id"):
+        return None
+    return best[0][1]
 
 
 def main(arguments=None):
@@ -242,6 +245,10 @@ def main(arguments=None):
     init_db()
     conn = get_connection()
     cursor = conn.cursor()
+    if process_all:
+        conn.execute("INSERT OR IGNORE INTO refresh_queue SELECT release_id, 'beatport' FROM releases")
+        conn.execute("INSERT OR IGNORE INTO refresh_track_queue SELECT id, 'beatport' FROM tracks")
+        conn.commit()
 
     # Before this source policy was introduced, a successful Beatport match was
     # deliberately left for manual confirmation. Bring those existing rows in
@@ -268,7 +275,7 @@ def main(arguments=None):
         "        WHERE track_id = tracks.id AND source = 'beatport'),"
         " key_source = 'beatport', key_verified = 1,"
         " key_needs_review = 0, key_alt = NULL, key_strength = NULL"
-        " WHERE COALESCE(key_source, '') <> 'manual' AND EXISTS ("
+        " WHERE key_human_approved = 0 AND COALESCE(key_source, '') <> 'manual' AND EXISTS ("
         "     SELECT 1 FROM key_sources"
         "     WHERE track_id = tracks.id AND source = 'beatport' AND key IS NOT NULL"
         " )"
@@ -279,7 +286,7 @@ def main(arguments=None):
     candidate_releases = {
         row["release_id"]
         for row in cursor.execute(
-            "SELECT release_id FROM releases WHERE ?"
+            "SELECT release_id FROM releases WHERE (? OR EXISTS (SELECT 1 FROM refresh_queue q WHERE q.release_id = releases.release_id AND q.step = 'beatport'))"
             " OR NOT EXISTS (SELECT 1 FROM workflow_steps"
             "                WHERE workflow_steps.release_id = releases.release_id"
             "                  AND step = 'beatport')",
@@ -294,19 +301,19 @@ def main(arguments=None):
         SELECT tracks.id, tracks.release_id, tracks.title, tracks.duration_display, tracks.bpm,
                tracks.bpm_source, tracks.bpm_alt, tracks.bpm_needs_review,
                tracks.bpm_verified, tracks.key, tracks.key_source,
-               tracks.key_needs_review, tracks.key_verified, tracks.isrc,
+               tracks.key_needs_review, tracks.key_verified, tracks.key_human_approved, tracks.isrc,
                COALESCE(tracks.artist, releases.artist) AS artist
         FROM tracks
         JOIN releases ON releases.release_id = tracks.release_id
         WHERE tracks.release_id IN (
                   SELECT release_id FROM releases
-                  WHERE ? OR NOT EXISTS (
+                  WHERE (? OR EXISTS (SELECT 1 FROM refresh_queue q WHERE q.release_id = releases.release_id AND q.step = 'beatport')) OR NOT EXISTS (
                       SELECT 1 FROM workflow_steps
                       WHERE workflow_steps.release_id = releases.release_id
                         AND step = 'beatport'
                   )
               )
-          AND (? OR NOT EXISTS (SELECT 1 FROM bpm_sources
+          AND (? OR EXISTS (SELECT 1 FROM refresh_track_queue q WHERE q.track_id = tracks.id AND q.step = 'beatport') OR NOT EXISTS (SELECT 1 FROM bpm_sources
                                 WHERE track_id = tracks.id AND source = 'beatport'))
         ORDER BY releases.artist, releases.title, tracks.sort_order, tracks.id
         """,
@@ -335,7 +342,7 @@ def main(arguments=None):
             "Could not get Beatport's anonymous token.\n"
             "It might be a connection issue, or Beatport changed its\n"
             "embedded player. Try again later; in the meantime\n"
-            "the rest of the workflow still works (`python -m vinyl_labels analyze`)."
+            f"the rest of the workflow still works (`{command_hint('analyze')}`)."
         )
         conn.close()
         return 1
@@ -373,12 +380,20 @@ def main(arguments=None):
                 "INSERT OR IGNORE INTO bpm_sources (track_id, source, bpm) VALUES (?, 'beatport', NULL)",
                 (row["id"],),
             )
+            conn.execute("DELETE FROM refresh_track_queue WHERE track_id = ? AND step = 'beatport'", (row["id"],))
             conn.commit()
             attempted.add(row["id"])
             print(f"{label} (not on Beatport)")
             time.sleep(0.6)
             continue
 
+        # Re-read after network I/O while holding the write transaction.
+        cursor.execute("BEGIN IMMEDIATE")
+        current = cursor.execute("SELECT * FROM tracks WHERE id = ?", (row["id"],)).fetchone()
+        if current is None:
+            conn.rollback()
+            continue
+        row = current
         updates = []
 
         mix = (candidate.get("mix_name") or "").strip()
@@ -465,7 +480,7 @@ def main(arguments=None):
                 )
                 stats["keys"] += 1
                 updates.append(f"key {key} ({to_camelot(key)})")
-            elif row["key_source"] == "manual":
+            elif row["key_source"] == "manual" or row["key_human_approved"]:
                 updates.append(f"Beatport key {key} (keeping yours)")
             elif row["key"] == key:
                 cursor.execute(
@@ -493,6 +508,7 @@ def main(arguments=None):
             stats["isrc"] += 1
             updates.append("ISRC")
 
+        conn.execute("DELETE FROM refresh_track_queue WHERE track_id = ? AND step = 'beatport'", (row["id"],))
         conn.commit()
         attempted.add(row["id"])
         print(f"{label} -> {', '.join(updates) if updates else 'no updates'}")
@@ -524,9 +540,9 @@ def main(arguments=None):
         "Matched Beatport BPMs are already confirmed; "
         "the editor is only needed for the rest."
     )
-    print("Next step: python -m vinyl_labels bandcamp  (missing covers/durations)")
-    print("        or: python -m vinyl_labels analyze   (audio fallback)")
-    print("        or: python -m vinyl_labels edit      (validate BPMs)")
+    print(f"Next step: {command_hint('bandcamp')}  (missing covers/durations)")
+    print(f"        or: {command_hint('analyze')}   (audio fallback)")
+    print(f"        or: {command_hint('edit')}      (validate BPMs)")
     return 1 if provider_failed else 0
 
 

@@ -181,6 +181,7 @@ class PrintableValidationTests(unittest.TestCase):
             CREATE TABLE tracks (
                 id INTEGER PRIMARY KEY,
                 release_id INTEGER NOT NULL,
+                sort_order INTEGER,
                 bpm REAL,
                 bpm_verified INTEGER NOT NULL,
                 bpm_unknown_approved INTEGER NOT NULL DEFAULT 0
@@ -215,7 +216,8 @@ class PrintableValidationTests(unittest.TestCase):
                 return_value=NonClosingConnection(self.conn),
             ),
         ):
-            return print_labels.validated_images(paths)
+            with mock.patch.object(print_labels, "same_image", return_value=True), mock.patch.object(print_labels, "render_release"), mock.patch.object(print_labels, "load_fonts", return_value=()):
+                return print_labels.validated_images(paths)
 
     def test_only_current_canonical_filename_is_printable(self):
         canonical = Path("Current Artist - Current Title (10).png")

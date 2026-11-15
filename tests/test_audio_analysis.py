@@ -1,12 +1,14 @@
 import contextlib
 import io
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import soundfile as sf
 
 from vinyl_labels import db
 from vinyl_labels.commands import analyze_bpm
@@ -31,6 +33,7 @@ class ChromaKeyTests(unittest.TestCase):
 
     def test_exact_detector_agreement_is_confirmed(self):
         with (
+            patch.object(analyze_bpm.subprocess, "run"),
             patch.object(analyze_bpm, "measure_key_essentia", return_value=("Am", 0.8)),
             patch.object(analyze_bpm, "measure_key_librosa", return_value=("Am", 0.7)),
         ):
@@ -40,6 +43,7 @@ class ChromaKeyTests(unittest.TestCase):
 
     def test_detector_disagreement_keeps_both_candidates(self):
         with (
+            patch.object(analyze_bpm.subprocess, "run"),
             patch.object(analyze_bpm, "measure_key_essentia", return_value=("Am", 0.8)),
             patch.object(analyze_bpm, "measure_key_librosa", return_value=("C", 0.7)),
         ):
@@ -48,6 +52,7 @@ class ChromaKeyTests(unittest.TestCase):
 
     def test_librosa_is_used_only_when_essentia_is_unavailable(self):
         with (
+            patch.object(analyze_bpm.subprocess, "run"),
             patch.object(analyze_bpm, "measure_key_essentia", return_value=(None, None)),
             patch.object(analyze_bpm, "measure_key_librosa", return_value=("C", 0.7)),
         ):
@@ -56,6 +61,7 @@ class ChromaKeyTests(unittest.TestCase):
 
     def test_essentia_is_selected_ahead_of_librosa(self):
         with (
+            patch.object(analyze_bpm.subprocess, "run"),
             patch.object(analyze_bpm, "measure_key_essentia", return_value=("Am", 0.8)),
             patch.object(analyze_bpm, "measure_key_librosa", return_value=("C", 0.7)),
         ):
@@ -75,6 +81,72 @@ class ChromaKeyTests(unittest.TestCase):
         bpm.assert_not_called()
         key.assert_called_once_with("x")
         self.assertEqual(result.key, "Am")
+
+
+class KeyAudioDecodingTests(unittest.TestCase):
+    def test_both_detectors_receive_the_complete_decoded_track(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.wav"
+            duration = 65
+            sample_rate = 44100
+            time = np.arange(duration * sample_rate) / sample_rate
+            stereo = np.column_stack((np.sin(2 * np.pi * 220 * time),
+                                      np.sin(2 * np.pi * 330 * time))) * 0.1
+            sf.write(source, stereo, sample_rate)
+
+            for extension, codec in (("m4a", "aac"), ("webm", "libopus"), ("wav", "pcm_s16le")):
+                with self.subTest(format=extension):
+                    downloaded = Path(directory) / f"download.{extension}"
+                    subprocess.run(
+                        [analyze_bpm.FFMPEG, "-y", "-loglevel", "error",
+                         "-i", str(source), "-c:a", codec, str(downloaded)],
+                        check=True,
+                    )
+                    decoded_paths = []
+
+                    def detect_key(path):
+                        decoded_paths.append(path)
+                        info = sf.info(path)
+                        self.assertEqual(info.format, "WAV")
+                        self.assertEqual(info.channels, 1)
+                        self.assertEqual(info.samplerate, 22050)
+                        self.assertAlmostEqual(info.duration, duration, delta=0.1)
+                        return "Am", 0.8
+
+                    with (
+                        patch.object(analyze_bpm, "measure_key_essentia", side_effect=detect_key),
+                        patch.object(analyze_bpm, "measure_key_librosa", side_effect=detect_key),
+                    ):
+                        key, _, doubtful, _, estimates = analyze_bpm.measure_key(downloaded)
+
+                    self.assertEqual((key, doubtful), ("Am", False))
+                    self.assertEqual(len(estimates), 2)
+                    self.assertEqual(len(decoded_paths), 2)
+                    self.assertEqual(decoded_paths[0], decoded_paths[1])
+                    self.assertNotEqual(decoded_paths[0], downloaded)
+                    self.assertFalse(decoded_paths[0].parent.exists())
+                    self.assertTrue(downloaded.exists())
+
+    def test_failed_conversion_propagates_and_removes_partial_wav(self):
+        decoded_paths = []
+
+        def fail_conversion(command, **kwargs):
+            wav = Path(command[-1])
+            decoded_paths.append(wav)
+            wav.write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, command)
+
+        with (
+            patch.object(analyze_bpm.subprocess, "run", side_effect=fail_conversion),
+            patch.object(analyze_bpm, "measure_key_essentia") as essentia,
+            patch.object(analyze_bpm, "measure_key_librosa") as librosa,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            analyze_bpm.measure_key(Path("broken.m4a"))
+
+        essentia.assert_not_called()
+        librosa.assert_not_called()
+        self.assertFalse(decoded_paths[0].parent.exists())
 
 
 class AnalyzeArgumentsTests(unittest.TestCase):

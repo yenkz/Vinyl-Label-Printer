@@ -22,14 +22,15 @@ Think of it as a mini spreadsheet with several "tabs":
 """
 
 import sqlite3
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from .paths import PROJECT_ROOT
+from .profiles import ProfileError, current_profile, request_profile
 
-DB_PATH = PROJECT_ROOT / "vinyl_labels.db"
+DB_PATH = current_profile().db_path
 BUSY_TIMEOUT_MS = 5_000
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 # Steps that operate on a record after it has been imported. When the workflow
 # ledger is introduced to an existing database, all existing records are
@@ -38,10 +39,58 @@ SCHEMA_VERSION = 8
 WORKFLOW_STEPS = ("beatport", "bandcamp", "spotify", "analyze", "render")
 
 
+def database_path():
+    profile = request_profile()
+    return profile.db_path if profile is not None else DB_PATH
+
+
+def _check_collection(conn):
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collection_identity'"
+    ).fetchone()
+    if not exists:
+        return
+    row = conn.execute("SELECT * FROM collection_identity WHERE singleton = 1").fetchone()
+    profile = current_profile()
+    if row and row["profile_id"] != profile.id:
+        raise ProfileError(f"Database belongs to profile '{row['profile_id']}', not '{profile.id}'.")
+    if (row and row["discogs_username"] and profile.username
+            and row["discogs_username"].casefold() != profile.username.casefold()):
+        raise ProfileError("Database owner does not match this profile's Discogs username.")
+
+
+def bind_collection(username, user_id=None):
+    """Verify persistent ownership before any collection import or pruning."""
+    profile = current_profile()
+    if profile.username and profile.username.casefold() != username.casefold():
+        raise ProfileError(f"Connected as '{username}', but '{profile.id}' belongs to '{profile.username}'.")
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM collection_identity WHERE singleton = 1").fetchone()
+        if row["discogs_username"] and row["discogs_username"].casefold() != username.casefold():
+            raise ProfileError(f"Database belongs to '{row['discogs_username']}', not '{username}'.")
+        if row["discogs_user_id"] and user_id is not None and row["discogs_user_id"] != str(user_id):
+            raise ProfileError("Discogs account ID does not match the database owner.")
+        conn.execute(
+            "UPDATE collection_identity SET discogs_username = ?,"
+            " discogs_user_id = COALESCE(?, discogs_user_id) WHERE singleton = 1",
+            (username, str(user_id) if user_id is not None else None),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def get_connection():
     """Open the database with the safety settings every caller relies on."""
-    conn = sqlite3.connect(DB_PATH, timeout=BUSY_TIMEOUT_MS / 1_000)
+    conn = sqlite3.connect(database_path(), timeout=BUSY_TIMEOUT_MS / 1_000)
     conn.row_factory = sqlite3.Row  # allows accessing columns by name, e.g., row["title"]
+    try:
+        _check_collection(conn)
+    except Exception:
+        conn.close()
+        raise
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     # WAL lets the editor read while a background enrichment command writes.
@@ -61,7 +110,7 @@ def backup_database(backup_dir=None):
     is used instead of copying the file so this remains safe when WAL is active.
     Returns the path to the newly created backup.
     """
-    source_path = Path(DB_PATH)
+    source_path = Path(database_path())
     if not source_path.is_file():
         raise FileNotFoundError(f"Database does not exist: {source_path}")
 
@@ -73,7 +122,7 @@ def backup_database(backup_dir=None):
     suffix = source_path.suffix or ".db"
     destination = destination_dir / f"{source_path.stem}.backup-{timestamp}{suffix}"
 
-    source = sqlite3.connect(source_path, timeout=BUSY_TIMEOUT_MS / 1_000)
+    source = get_connection()
     target = sqlite3.connect(destination)
     try:
         source.backup(target)
@@ -87,6 +136,90 @@ def backup_database(backup_dir=None):
         source.close()
     return destination
 
+
+
+def list_backups(backup_dir=None):
+    """Newest-first snapshots, optionally in an external backup directory."""
+    source = Path(database_path())
+    directory = Path(backup_dir) if backup_dir is not None else source.parent / "backups"
+    return sorted(directory.glob(f"{source.stem}.backup-*{source.suffix or '.db'}"), reverse=True)
+
+
+def _validate_restore(conn, allow_legacy=False):
+    if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        raise ValueError("Snapshot failed SQLite integrity checks")
+    if conn.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("Snapshot contains broken database references")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise ValueError(f"Snapshot schema {version} is newer than supported schema {SCHEMA_VERSION}")
+    for table, required in (("releases", {"release_id", "artist", "title"}),
+                            ("tracks", {"id", "release_id", "title"})):
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if not required <= columns:
+            raise ValueError("File is not a supported vinyl collection database")
+    identity = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'collection_identity' AND type = 'table'").fetchone()
+    if not identity or not conn.execute("SELECT 1 FROM collection_identity WHERE singleton = 1").fetchone():
+        if not allow_legacy or current_profile().id != "mine":
+            raise ValueError("Snapshot has no collection identity; trusted legacy snapshots require --allow-legacy with mine")
+    else:
+        _check_collection(conn)
+        row = conn.execute("SELECT * FROM collection_identity WHERE singleton = 1").fetchone()
+        destination = Path(database_path())
+        if destination.is_file():
+            current = get_connection()
+            try:
+                exists = current.execute("SELECT 1 FROM sqlite_master WHERE name = 'collection_identity'").fetchone()
+                owner = current.execute("SELECT * FROM collection_identity WHERE singleton = 1").fetchone() if exists else None
+                if owner:
+                    for field in ("discogs_username", "discogs_user_id"):
+                        if owner[field] and (not row[field] or str(owner[field]).casefold() != str(row[field]).casefold()):
+                            raise ProfileError("Snapshot belongs to a different Discogs account")
+            finally:
+                current.close()
+
+
+def restore_database(snapshot, *, allow_legacy=False):
+    """Restore a snapshot while excluding render and print jobs."""
+    from .locking import collection_artifact_lock
+
+    with collection_artifact_lock():
+        return _restore_database(snapshot, allow_legacy=allow_legacy)
+
+
+def _restore_database(snapshot, *, allow_legacy=False):
+    """Validate a stable snapshot, back up current data, and restore atomically.
+
+    SQLite's backup API commits the replacement transaction, retaining the live
+    database inode and handling WAL safely. Callers must stop editors/workflows
+    first so stale application state cannot write after restoration.
+    """
+    snapshot = Path(snapshot).expanduser().resolve(strict=True)
+    destination = Path(database_path())
+    if snapshot == destination.resolve():
+        raise ValueError("Choose a backup file, not the active database")
+    # Stage a private SQLite-consistent copy: validation and restore use exactly
+    # the same bytes even if the supplied snapshot is changed during this call.
+    with tempfile.TemporaryDirectory(prefix="vinyl-restore-") as directory:
+        staged = sqlite3.connect(Path(directory) / "snapshot.db")
+        staged.row_factory = sqlite3.Row
+        try:
+            source = sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)
+            try:
+                source.backup(staged)
+            finally:
+                source.close()
+            _validate_restore(staged, allow_legacy)
+            safety = backup_database() if destination.exists() else None
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            target = sqlite3.connect(destination, timeout=BUSY_TIMEOUT_MS / 1000)
+            try:
+                staged.backup(target)
+            finally:
+                target.close()
+            return safety
+        finally:
+            staged.close()
 
 def _add_safety_indexes(conn):
     """Add non-destructive indexes, tolerating ambiguous legacy positions."""
@@ -244,6 +377,13 @@ def _migrate_database(conn):
             applied_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS collection_identity (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            profile_id TEXT NOT NULL,
+            discogs_username TEXT,
+            discogs_user_id TEXT
+        );
+
         CREATE TABLE IF NOT EXISTS releases (
             release_id   INTEGER PRIMARY KEY,   -- Discogs record ID
             artist       TEXT,
@@ -357,6 +497,11 @@ def _migrate_database(conn):
         )
     if "key_strength" not in columns:
         conn.execute("ALTER TABLE tracks ADD COLUMN key_strength REAL")
+    if "key_human_approved" not in columns:
+        conn.execute("ALTER TABLE tracks ADD COLUMN key_human_approved INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE tracks SET key_human_approved = 1 WHERE key_source = 'manual'")
+    conn.execute("CREATE TABLE IF NOT EXISTS refresh_queue (release_id INTEGER NOT NULL REFERENCES releases(release_id) ON DELETE CASCADE, step TEXT NOT NULL, PRIMARY KEY(release_id, step))")
+    conn.execute("CREATE TABLE IF NOT EXISTS refresh_track_queue (track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE, step TEXT NOT NULL, PRIMARY KEY(track_id, step))")
     if "sort_order" not in columns:
         conn.execute("ALTER TABLE tracks ADD COLUMN sort_order INTEGER")
     # Preserve existing track IDs while assigning deterministic display order.
@@ -434,7 +579,13 @@ def _migrate_database(conn):
             (6, "per_track_workflow_progress"),
             (7, "retire_digital_library"),
             (8, "explicit_unknown_bpm_approval"),
+            (9, "collection_profile_identity"),
+            (10, "human_key_choices_and_refresh_queue"),
         ),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO collection_identity (singleton, profile_id) VALUES (1, ?)",
+        (current_profile().id,),
     )
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -486,6 +637,7 @@ def mark_workflow_step(conn, release_id, step):
     found every field. Normal runs do not repeatedly search old misses; pass
     --all when you deliberately want to try them again.
     """
+    conn.execute("DELETE FROM refresh_queue WHERE release_id = ? AND step = ?", (release_id, step))
     conn.execute(
         "INSERT INTO workflow_steps (release_id, step) VALUES (?, ?)"
         " ON CONFLICT(release_id, step) DO UPDATE SET completed_at = CURRENT_TIMESTAMP",

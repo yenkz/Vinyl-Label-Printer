@@ -49,9 +49,18 @@ from PIL import Image
 
 from vinyl_labels import config
 from vinyl_labels.db import get_connection, init_db
+from vinyl_labels.locking import artifact_lock
 from vinyl_labels.paths import project_path
+from vinyl_labels.profiles import command_hint, current_profile, make_hint
 
-from .render_labels import file_name, release_id_from_path, unique_artifact_path
+from .render_labels import (
+    file_name,
+    load_fonts,
+    release_id_from_path,
+    render_release,
+    same_image,
+    unique_artifact_path,
+)
 
 OUTPUT_DIR = project_path(config.OUTPUT_DIR)
 PRINTED_DIR = OUTPUT_DIR / "printed"
@@ -162,7 +171,14 @@ def validated_images(paths):
             (release_id,),
         ).fetchone()
         if row["total"] and row["valid"] == row["total"]:
-            printable.append(path)
+            tracks = conn.execute(
+                "SELECT * FROM tracks WHERE release_id = ? ORDER BY sort_order, id",
+                (release_id,),
+            ).fetchall()
+            if same_image(render_release(release, tracks, *load_fonts()), path):
+                printable.append(path)
+            else:
+                blocked.append(path)
         else:
             blocked.append(path)
     conn.close()
@@ -331,8 +347,11 @@ def parse_arguments(arguments=None):
     return parser.parse_args(arguments)
 
 
+@artifact_lock
 def main(arguments=None):
     args = parse_arguments(arguments)
+    profile = current_profile()
+    print(f"Collection: {profile.name} ({profile.id})")
     test_mode = args.test
     batch_mode = args.batch
     yes_to_all = False
@@ -345,7 +364,7 @@ def main(arguments=None):
         print(
             f"Skipping {len(blocked)} unsafe pending label(s): each label must "
             "have a current release filename, a unique release ID, and every "
-            "BPM validated or explicitly approved as unknown. Run `make render` after any metadata change."
+            f"BPM validated or explicitly approved as unknown. Run `{make_hint('render')}` after any metadata change."
         )
 
     if not images:
@@ -355,9 +374,9 @@ def main(arguments=None):
             print(f"No pending labels containing '{filter_str}'.")
         else:
             print(f"No pending labels in {OUTPUT_DIR}/.")
-        print("Already printed ones are in labels_output/printed/. To reprint,")
-        print("run python -m vinyl_labels render FILTER --all (or move it back);")
-        print("to generate new ones normally run: python -m vinyl_labels render")
+        print(f"Already printed ones are in {PRINTED_DIR}/. To reprint,")
+        print(f"run {command_hint('render FILTER --all')} (or move it back);")
+        print(f"to generate new ones normally run: {command_hint('render')}")
         return 0
 
     if test_mode:
@@ -373,12 +392,12 @@ def main(arguments=None):
 
         if batch_mode:
             prompt = (
-                f"Print all {len(images)} labels continuously now? "
+                f"Print all {len(images)} labels for {profile.name} ({profile.id}) continuously now? "
                 "There will be no pauses. (y/n): "
             )
         else:
             prompt = (
-                f"Print the {len(images)} labels now? "
+                f"Print the {len(images)} labels for {profile.name} ({profile.id}) now? "
                 "(y = yes / a = yes to all / n = cancel): "
             )
         response = input(prompt).strip().lower()
@@ -397,6 +416,10 @@ def main(arguments=None):
     total_length_mm = 0
     for i, path in enumerate(images, start=1):
         try:
+            # User edits may have happened during the initial confirmation prompt.
+            current, _blocked = validated_images([path])
+            if not current:
+                raise RuntimeError("Label changed or became stale; render it again before printing")
             with Image.open(path) as img:
                 img.load()
                 # Estimate after applying the same portrait rotation, width
@@ -498,16 +521,16 @@ def main(arguments=None):
         elif confirmation == "y":
             move_to_printed(path)
             printed += 1
-            print("   Confirmed; moved to labels_output/printed/.")
+            print(f"   Confirmed; moved to {PRINTED_DIR}/.")
         elif confirmation == "n":
-            print("   Not confirmed; kept in labels_output/ for retry.")
+            print(f"   Not confirmed; kept in {OUTPUT_DIR}/ for retry.")
         else:
             print("   Not confirmed; kept pending. Stopped before the next label.")
             break
 
     if test_mode:
         print(f"\nIn total about {total_length_mm / 10:.0f}cm of roll would be used.")
-        print("To actually print: python -m vinyl_labels print")
+        print(f"To actually print: {command_hint('print')}")
     else:
         if batch_mode:
             try:
@@ -519,7 +542,7 @@ def main(arguments=None):
                 )
         print(f"\nDone. {printed} of {len(images)} labels confirmed printed.")
         if printed < len(images):
-            print("Failed or unconfirmed labels stayed in labels_output/ to retry.")
+            print(f"Failed or unconfirmed labels stayed in {OUTPUT_DIR}/ to retry.")
     return int(operational_failed)
 
 

@@ -34,6 +34,7 @@ from vinyl_labels import db as database
 from vinyl_labels.common import download_cover, normalize
 from vinyl_labels.db import get_connection, init_db
 from vinyl_labels.paths import PROJECT_ROOT
+from vinyl_labels.profiles import ProfileError, command_hint, current_profile, read_token
 
 
 def clean_artist(name):
@@ -101,7 +102,13 @@ def parse_arguments(arguments=None):
 def main(arguments=None):
     refresh_all = parse_arguments(arguments).all
 
-    if not config.DISCOGS_USER_TOKEN:
+    profile = current_profile()
+    try:
+        token = config.DISCOGS_USER_TOKEN if profile.id == "mine" else read_token(profile)
+    except ProfileError as error:
+        print(error)
+        return 2
+    if not token:
         print(
             "Your Discogs token is missing.\n"
             "Copy .env.example as .env (if it doesn't exist) and fill in\n"
@@ -110,19 +117,30 @@ def main(arguments=None):
         )
         return 2
 
-    init_db()  # create tables on first run
-    if refresh_all and database.DB_PATH.exists():
-        backup = database.backup_database()
-        print(f"Safety backup created: {backup}")
-
     print("Connecting to Discogs...")
     d = discogs_client.Client(
         config.DISCOGS_USER_AGENT,
-        user_token=config.DISCOGS_USER_TOKEN,
+        user_token=token,
     )
 
-    me = d.identity()
+    try:
+        me = d.identity()
+    except Exception:
+        print("Could not authenticate with Discogs. Check this collection's token and connection.")
+        return 1
     print(f"Connected as: {me.username}\n")
+    if profile.username and profile.username.casefold() != me.username.casefold():
+        print(f"Account mismatch: '{profile.id}' belongs to '{profile.username}'. Nothing imported.")
+        return 2
+    try:
+        init_db()
+        database.bind_collection(me.username, getattr(me, "id", None))
+    except ProfileError as error:
+        print(f"Collection sync refused: {error}")
+        return 2
+    if refresh_all and database.database_path().exists():
+        backup = database.backup_database()
+        print(f"Safety backup created: {backup}")
 
     # Folder 0 ("All") always contains your entire collection,
     # regardless of how you've organized it into subfolders.
@@ -380,7 +398,7 @@ def main(arguments=None):
     )
     if errors:
         print(f"{len(errors)} records had errors (see above).")
-    print("Next step: python -m vinyl_labels beatport  (BPM and tonality)")
+    print(f"Next step: {command_hint('beatport')}  (BPM and tonality)")
     return 1 if errors else 0
 
 

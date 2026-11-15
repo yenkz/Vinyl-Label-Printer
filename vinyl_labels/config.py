@@ -11,14 +11,19 @@ import os
 from dotenv import load_dotenv
 
 from .paths import PROJECT_ROOT
+from .profiles import current_profile
 
 # Load variables from the .env file in this directory.
 load_dotenv(PROJECT_ROOT / ".env")
+ACTIVE_PROFILE = current_profile()
 
 # =========================================================
 # 1) PERSONAL DATA (comes from the .env file)
 # =========================================================
-DISCOGS_USER_TOKEN = os.environ.get("DISCOGS_USER_TOKEN", "")
+DISCOGS_USER_TOKEN = (
+    os.environ.get("DISCOGS_USER_TOKEN", "") if ACTIVE_PROFILE.id == "mine" else ""
+)
+DISCOGS_USERNAME = ACTIVE_PROFILE.username
 # OPTIONAL. Spotify app (https://developer.spotify.com/dashboard)
 # to enrich labels: album cover, missing durations from Discogs, and ISRC.
 # Note: new Spotify apps do NOT have BPM access (audio-features blocked since Nov 2024).
@@ -75,10 +80,10 @@ LABEL_WIDTH_MM = 62
 LABEL_WIDTH_PX = 696  # printable width in pixels at 300dpi (fixed)
 
 # Folder where generated images will be saved, ready to print.
-OUTPUT_DIR = "labels_output"
+OUTPUT_DIR = ACTIVE_PROFILE.relative_path("labels_output")
 
 # Folder where downloaded covers are saved (one per record).
-COVERS_DIR = "covers"
+COVERS_DIR = ACTIVE_PROFILE.relative_path("covers")
 
 # Font (typeface) to use on labels. If it doesn't exist on your
 # computer, the script automatically falls back to a basic font.

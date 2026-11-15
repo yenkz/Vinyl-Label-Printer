@@ -41,6 +41,7 @@ from vinyl_labels.commands.analyze_bpm import (
     parse_duration,
 )
 from vinyl_labels.db import get_connection, init_db, record_bpm_source
+from vinyl_labels.profiles import command_hint
 
 
 def parse_arguments(arguments=None):
@@ -132,8 +133,8 @@ def main(arguments=None):
                 # Two independent measurements agree: it's noted
                 # (in the editor you validate it with one click).
                 cursor.execute(
-                    "UPDATE tracks SET bpm_source = ? WHERE id = ?",
-                    (source.platform, row["id"]),
+                    "UPDATE tracks SET bpm_source = ? WHERE id = ? AND bpm = ? AND bpm_verified = 0",
+                    (source.platform, row["id"], row["bpm"]),
                 )
                 record_bpm_source(
                     conn, row["id"], source.platform, new, source.detail
@@ -146,8 +147,8 @@ def main(arguments=None):
                 # one and leave the old one one click away in the editor.
                 cursor.execute(
                     "UPDATE tracks SET bpm = ?, bpm_alt = ?, bpm_needs_review = 1,"
-                    " bpm_verified = 0, bpm_source = ? WHERE id = ?",
-                    (new, row["bpm"], source.platform, row["id"]),
+                    " bpm_verified = 0, bpm_source = ? WHERE id = ? AND bpm = ? AND bpm_verified = 0",
+                    (new, row["bpm"], source.platform, row["id"], row["bpm"]),
                 )
                 record_bpm_source(
                     conn, row["id"], source.platform, new, source.detail
@@ -155,7 +156,7 @@ def main(arguments=None):
                 conn.commit()
                 corrected += 1
                 print(f"{label} -> {row['bpm']:g} seems mismeasured: "
-                      f"now {new:g} BPM (confirm with `python -m vinyl_labels edit`)")
+                      f"now {new:g} BPM (confirm with `{command_hint('edit')}`)")
 
             time.sleep(3)  # pause to not wake YouTube's anti-bot
 
@@ -164,10 +165,10 @@ def main(arguments=None):
     print(f"Confirmed: {confirmed} · Corrected: {corrected}")
     if corrected:
         print("Corrected ones are marked as doubtful: take a look with:")
-        print("python -m vinyl_labels edit (filter 'doubtful only')")
+        print(f"{command_hint('edit')} (filter 'doubtful only')")
     if confirmed:
         print("Confirmed ones are ready to validate with one click in the editor:")
-        print("python -m vinyl_labels edit (filter 'unvalidated only')")
+        print(f"{command_hint('edit')} (filter 'unvalidated only')")
     if interrupted:
         return 130
     return 1 if errors else 0

@@ -26,6 +26,14 @@ class Response:
 
 
 class SearchOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        sleeper = patch.object(enrich_bandcamp.time, "sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+        pacer = patch.object(enrich_bandcamp, "_request_pacer", enrich_bandcamp._RequestPacer())
+        pacer.start()
+        self.addCleanup(pacer.stop)
+
     def test_beatport_empty_catalog_is_a_miss_but_http_failure_is_retryable(self):
         with (
             patch.object(enrich_beatport, "current_token", return_value="token"),
@@ -235,6 +243,7 @@ def create_database(path):
             key_alt TEXT,
             key_needs_review INTEGER NOT NULL DEFAULT 0,
             key_verified INTEGER NOT NULL DEFAULT 0,
+            key_human_approved INTEGER NOT NULL DEFAULT 0,
             key_strength REAL,
             isrc TEXT
         );
@@ -253,6 +262,8 @@ def create_database(path):
             detail TEXT,
             UNIQUE(track_id, source)
         );
+        CREATE TABLE refresh_queue (release_id INTEGER, step TEXT, PRIMARY KEY(release_id,step));
+        CREATE TABLE refresh_track_queue (track_id INTEGER, step TEXT, PRIMARY KEY(track_id,step));
         CREATE TABLE workflow_steps (
             release_id INTEGER NOT NULL,
             step TEXT NOT NULL,
@@ -298,6 +309,7 @@ class WorkflowFailureTests(unittest.TestCase):
                     ]
                 )
             elif module is enrich_bandcamp:
+                patches.append(patch.object(module, "search_track_bandcamp", return_value=None))
                 patches.append(
                     patch.object(
                         module,

@@ -36,6 +36,7 @@ from vinyl_labels import config
 from vinyl_labels.common import download_cover, format_duration, looks_similar, normalize
 from vinyl_labels.db import get_connection, init_db, mark_workflow_step
 from vinyl_labels.paths import PROJECT_ROOT
+from vinyl_labels.profiles import command_hint
 
 SPOTIFY_ACCOUNTS = "https://accounts.spotify.com/api/token"
 SPOTIFY_API = "https://api.spotify.com/v1"
@@ -218,7 +219,7 @@ def choose_spotify_track(
             continue
         if not _track_titles_match(candidate["title"], title):
             continue
-        if not release_already_matched and not _artists_match(artist, candidate["artists"]):
+        if not _artists_match(artist, candidate["artists"]):
             continue
         viable.append(candidate)
 
@@ -327,8 +328,11 @@ def main(arguments=None):
     init_db()
     conn = get_connection()
     cursor = conn.cursor()
+    if process_all:
+        conn.execute("INSERT OR IGNORE INTO refresh_queue SELECT release_id, 'spotify' FROM releases")
+        conn.commit()
     cursor.execute(
-        "SELECT * FROM releases WHERE ? OR NOT EXISTS ("
+        "SELECT * FROM releases WHERE (? OR EXISTS (SELECT 1 FROM refresh_queue q WHERE q.release_id = releases.release_id AND q.step = 'spotify')) OR NOT EXISTS ("
         " SELECT 1 FROM workflow_steps"
         " WHERE workflow_steps.release_id = releases.release_id"
         "   AND step = 'spotify')"
@@ -510,8 +514,8 @@ def main(arguments=None):
         print(f"Durations found by individual track search: {stats['track_matches']}.")
     if stats["no_album"]:
         print(f"Records without a Spotify album match: {stats['no_album']} (individual tracks checked).")
-    print("Next step: python -m vinyl_labels analyze  (if BPMs are pending)")
-    print("        or: python -m vinyl_labels render")
+    print(f"Next step: {command_hint('analyze')}  (if BPMs are pending)")
+    print(f"        or: {command_hint('render')}")
     return 1 if provider_failed else 0
 
 
