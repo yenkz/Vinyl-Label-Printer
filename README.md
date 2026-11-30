@@ -1,13 +1,14 @@
 # Vinyl Label Printer
 
-Generates and prints labels with the album cover, record label, release date,
-and track list of your vinyl records (position A1/A2/B1..., title, duration,
-BPM and key in Camelot notation) from your Discogs collection, to stick on each record sleeve.
+Generates and prints sleeve labels from your Discogs collection. Each label
+includes a QR code for the exact Discogs edition or its cover art, the record
+label and release date, optional styles, and a track list with positions, titles,
+durations, BPM, and Camelot keys.
 
 Data sources, in order of priority:
 
 1. **Discogs** — the master source: the record, label, catalog number,
-   release date, cover art (from the actual vinyl edition), and track list.
+   release date, styles, cover art (from the actual vinyl edition), and track list.
 2. **Beatport** — BPM and key (tonality), the standard for electronic music.
    Consulted for every newly imported track: it's the BPM reference.
    No account or API key required.
@@ -53,7 +54,7 @@ comes out exactly as long as needed based on the number of tracks.
    make setup
    ```
    (installs the exact versions from `uv.lock` in a project-specific environment
-   and creates the `.env` file)
+   and creates `.env` and `config.json` if needed)
 4. Copy `.env.example` as `.env` and fill in your personal data there
    (the `make setup` above already copies it for you):
    - Your Discogs token (`DISCOGS_USER_TOKEN`)
@@ -66,7 +67,7 @@ comes out exactly as long as needed based on the number of tracks.
      Bandcamp don't need credentials: those steps work unconfigured.
 
    The `.env` file is not uploaded to git, so your tokens stay only on your
-   computer. Technical settings (printer model, fonts, etc.) remain in
+   computer. Printer hardware settings live in
    `vinyl_labels/config.py`:
    edit `PRINTER_MODEL` there if your printer isn't the QL-800.
 
@@ -88,9 +89,8 @@ make render dry=1 # preview new/updated/unchanged/blocked decisions without chan
 make print       # Print pending labels
 ```
 
-`make todo` runs the complete automatic chain sequentially, including the slow
-audio-analysis fallback; it stops at the first operational failure instead of
-recording a temporary provider outage as a permanent miss. To deliberately revisit the
+`make todo` runs the selected stages in order and stops at the first
+operational failure. To deliberately revisit the
 whole collection, add `full=1` to any command—for example `make beatport
 full=1`, `make render full=1`, or `make todo full=1`. Naming a render filter is
 also explicit, so `make render d=aphex` regenerates the matching record even if
@@ -101,6 +101,37 @@ There is also one consistent command-line front door. For example,
 `python -m vinyl_labels fetch --all`, or `python -m vinyl_labels render aphex`.
 Run `make check` for software tests and `make print-test` for the printer dry run.
 Run `make backup` whenever you want an additional manual database snapshot.
+
+### Label and workflow configuration
+
+Edit `config.json` in the project root. Setup creates it from
+`config.example.json`, which also supplies defaults for omitted settings.
+The example explains each option and workflow stage under `_comments`.
+
+- Set `"label_visual"` to `"discogs_qr"` to link directly to the release page,
+  or `"artwork"` to print the downloaded cover.
+- Set `"show_styles"` to `true` to print up to four Discogs styles for the
+  release, or `false` to hide them.
+- Use the `"workflow_stages"` array to select which stages `make todo` runs.
+  The default runs fetch, Beatport, Bandcamp, Spotify, audio analysis, and render. Add `edit`
+  to pause for review, `print-test` to preview the print job, or `print`
+  to send labels after the normal printer confirmation.
+
+The next incremental fetch fills in styles for existing releases when styles
+are enabled. Run `make render` after changing label settings to update eligible
+labels. If you already have a local environment, run `make setup` once to install
+the QR dependency.
+
+For one run, supply the stages on the command line. This example reviews
+existing data, renders approved labels, and tests their print conversion.
+
+```sh
+make todo steps=edit,render,print-test
+```
+
+Use `python -m vinyl_labels workflow --steps edit,render,print-test` for the
+same run through the CLI. With `edit` selected, click **Finish review** in
+the browser to continue. Releases with unresolved BPMs stay pending.
 
 ### Separate collections for friends
 
@@ -189,8 +220,8 @@ python -m vinyl_labels print      # 8. Print pending labels
 Notes:
 
 - Step 1 also downloads the cover of each new record directly from Discogs
-  (the photo of the actual vinyl edition, printed at the top of the label,
-  halftoned to black and white). Covers are saved in `covers/`, one per record,
+  (the photo of the actual vinyl edition). In artwork mode it prints at the top
+  of the label, halftoned to black and white. Covers are saved in `covers/`, one per record,
   and don't overwrite each other. To refresh existing Discogs data, run
   `make fetch full=1`. Very dark or photographic covers lose a lot in halftoning:
   thermal printing has no grays.
@@ -275,9 +306,10 @@ Notes:
   validated because you chose it seeing all options). Typing a BPM manually also
   counts as validating it. Questionable fallback measurements are highlighted with
   the alternate value one click away. Key candidates appear under the key field in
-  the same editor. The goal is to validate every BPM and resolve doubtful keys;
-  printing itself remains gated by BPM validation, so a genuinely atonal track may
-  still have an empty key.
+  the same editor. **Accept all suggestions** confirms the current unverified
+  or doubtful BPMs and keys across the selected collection, regardless of search
+  filters. Empty BPMs still require a value or explicit unknown approval.
+  An empty key is allowed when printing.
 - Step 1 can be repeated when you buy new records: it skips records already
   saved, adds only the delta without duplicating, and removes from the database
   records no longer in your collection. `make fetch full=1` refreshes all saved

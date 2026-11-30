@@ -180,7 +180,9 @@ class CollectionProfileTests(ProfileFixtures, unittest.TestCase):
     def test_cli_pins_every_workflow_subprocess_without_changing_parent_environment(self):
         with patch.object(cli.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.main(["--profile", "alex", "workflow", "--skip-analyze"]), 0)
+                self.assertEqual(cli.main([
+                    "--profile", "alex", "workflow", "--steps", "fetch,beatport,bandcamp,spotify,render",
+                ]), 0)
         self.assertEqual(run.call_count, 5)
         for call in run.call_args_list:
             self.assertEqual(call.kwargs["env"][profiles.PROFILE_ENV], "alex")

@@ -1,8 +1,8 @@
 """
 render_labels.py — STEP 7
 
-Generates ONE image per vinyl record (not one per track), with the cover,
-label, and release date in the header, and a table of all its tracks:
+Generates ONE image per vinyl record, with the Discogs QR or cover, record
+label, release date, and optional styles in the header, and a table of its tracks:
 position, title, duration, BPM, and tonality (key, in Camelot notation: "8A").
 The width is always 696px (the 62mm of the roll), and height varies based on
 how many tracks the record has.
@@ -34,6 +34,7 @@ How to run it:
 """
 
 import argparse
+import json
 import re
 import sqlite3
 import subprocess
@@ -41,6 +42,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+from qrcode import QRCode
 
 from vinyl_labels import config
 from vinyl_labels.common import to_camelot
@@ -58,7 +60,7 @@ META_LINE = 32     # height of small rows (label / date)
 TITLES_ROW = 30    # row with column names (DUR/BPM/KEY)
 ROW_HEIGHT = 46
 FOOTER_MARGIN = 16
-COVER_PX = 170      # side of cover in header
+COVER_PX = 170      # space reserved for the cover or Discogs QR
 
 
 def load_fonts():
@@ -96,6 +98,30 @@ def load_cover(release):
     except OSError:
         return None
     return cover.convert("RGB")
+
+
+def discogs_qr(release_id):
+    qr = QRCode()
+    qr.add_data(f"https://www.discogs.com/release/{release_id}")
+    qr.make(fit=True)
+    # Whole-pixel modules and a four-module white border keep the QR sharp.
+    qr.box_size = COVER_PX // (qr.modules_count + 2 * qr.border)
+    return qr.make_image().get_image().convert("RGB")
+
+
+def style_lines(release, font, max_width):
+    # Dry runs can read an older database before its first migration.
+    if not config.LABEL_SHOW_STYLES or "styles" not in release.keys() or not release["styles"]:
+        return []
+    styles = json.loads(release["styles"])[:4]
+    lines = []
+    for style in styles:
+        combined = " · ".join((lines[-1], style)) if lines else ""
+        if combined and font.getlength(combined) <= max_width:
+            lines[-1] = combined
+        else:
+            lines.append(style)
+    return lines
 
 
 def truncate_text(draw, text, font, max_width):
@@ -202,28 +228,30 @@ def archive_orphaned_pending(output_dir, current_release_ids):
 
 
 def render_release(release, tracks, font_title, font_text, font_bpm, font_meta):
-    cover = load_cover(release)
+    if config.LABEL_VISUAL == "discogs_qr":
+        visual = discogs_qr(release["release_id"])
+    elif config.LABEL_VISUAL == "artwork":
+        visual = load_cover(release)
+    else:
+        raise ValueError('label_visual in config.json must be "discogs_qr" or "artwork".')
     label = " · ".join(filter(None, (release["label"], release["catno"])))
     date = format_date(release)
 
-    # --- Header: cover on the left (if any) and next to it the artist
-    # (bold), the record, the label, and the release date ---
-    text_x = MARGIN + COVER_PX + 16 if cover else MARGIN
-    text_y = 14 if cover else 6
-    y = text_y + HEADER_LINE * 2
-    if label:
-        y += META_LINE
-    if date:
-        y += META_LINE
-    header_height = max(y + 12, COVER_PX + 24 if cover else 0)
+    text_x = MARGIN + COVER_PX + 16 if visual else MARGIN
+    text_y = 14 if visual else 6
+    usable_width = config.LABEL_WIDTH_PX - text_x - MARGIN
+    metadata = [value for value in (label, date) if value]
+    metadata.extend(style_lines(release, font_meta, usable_width))
+    text_bottom = text_y + HEADER_LINE * 2 + META_LINE * len(metadata)
+    header_height = max(text_bottom + 12, COVER_PX + 24 if visual else 0)
 
     total_height = header_height + TITLES_ROW + ROW_HEIGHT * len(tracks) + FOOTER_MARGIN
     img = Image.new("RGB", (config.LABEL_WIDTH_PX, total_height), "white")
     draw = ImageDraw.Draw(img)
 
-    if cover:
-        img.paste(cover, (MARGIN, 12))
-    usable_width = config.LABEL_WIDTH_PX - text_x - MARGIN
+    if visual:
+        offset = (COVER_PX - visual.width) // 2
+        img.paste(visual, (MARGIN + offset, 12 + offset))
 
     y = text_y
     artist_text = truncate_text(draw, release["artist"], font_title, usable_width)
@@ -232,11 +260,9 @@ def render_release(release, tracks, font_title, font_text, font_bpm, font_meta):
     release_text = truncate_text(draw, release["title"], font_text, usable_width)
     draw.text((text_x, y), release_text, font=font_text, fill="black")
     y += HEADER_LINE
-    if label:
-        draw.text((text_x, y), truncate_text(draw, label, font_meta, usable_width), font=font_meta, fill="black")
+    for value in metadata:
+        draw.text((text_x, y), truncate_text(draw, value, font_meta, usable_width), font=font_meta, fill="black")
         y += META_LINE
-    if date:
-        draw.text((text_x, y), date, font=font_meta, fill="black")
     draw.line(
         [(MARGIN, header_height - 8), (config.LABEL_WIDTH_PX - MARGIN, header_height - 8)],
         fill="black",

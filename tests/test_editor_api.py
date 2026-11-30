@@ -161,6 +161,33 @@ class EditorApiTests(unittest.TestCase):
         self.assertEqual((track["key_alt"], track["key_needs_review"]), (None, 0))
         self.assertEqual((track["bpm_verified"], track["key_verified"]), (1, 1))
 
+    def test_bulk_accept_confirms_current_suggestions_and_preserves_empty_bpm(self):
+        snapshot = edit_bpm.read_data()["suggestions"]
+        handler = self.request("/api/accept-suggestions", {"expected": snapshot["version"]})
+
+        handler.send_error.assert_not_called()
+        self.assertEqual(json.loads(handler.respond.call_args.args[0]), {"bpm": 1, "key": 1})
+        track = self.fetch_track()
+        self.assertEqual((track["bpm"], track["bpm_source"]), (120, "beatport"))
+        self.assertEqual((track["key"], track["key_source"]), ("Am", "essentia"))
+        self.assertEqual((track["bpm_verified"], track["key_human_approved"]), (1, 1))
+        self.assertEqual((track["bpm_alt"], track["key_alt"]), (None, None))
+        self.assertEqual((track["bpm_needs_review"], track["key_needs_review"]), (0, 0))
+        self.assertIsNone(self.fetch_track(20)["bpm"])
+        self.assertEqual(self.fetch_track(20)["bpm_unknown_approved"], 0)
+
+    def test_bulk_accept_rejects_changed_candidates_without_partial_approval(self):
+        snapshot = edit_bpm.read_data()["suggestions"]
+        with contextlib.closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE tracks SET key = 'Dm' WHERE id = 10")
+
+        handler = self.request("/api/accept-suggestions", {"expected": snapshot["version"]})
+
+        handler.send_error.assert_called_once_with(409)
+        handler.respond.assert_not_called()
+        self.assertEqual(self.fetch_track()["bpm_verified"], 0)
+        self.assertEqual(self.fetch_track()["key_verified"], 0)
+
     def test_missing_or_empty_tracks_are_not_reported_as_successful(self):
         for path, payload in (
             ("/api/bpm", {"id": 999, "bpm": 128}),

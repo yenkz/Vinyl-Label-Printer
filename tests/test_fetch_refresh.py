@@ -1,8 +1,9 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vinyl_labels import db
 from vinyl_labels.commands import fetch_discogs
@@ -103,6 +104,27 @@ class FetchRefreshTests(unittest.TestCase):
         self.assertIsNone(
             conn.execute("SELECT 1 FROM bpm_sources WHERE track_id = 11").fetchone()
         )
+        conn.close()
+
+    def test_incremental_fetch_backfills_styles_without_refreshing_tracks(self):
+        self.seed_release()
+        saved = release(1, "Remote Title", [])
+        saved.data["styles"] = ["Techno", " Tech House ", "Techno", "Minimal"]
+        saved.refresh = Mock()
+        new = release(2, "New", [track("A1", "New Song")])
+        new.data["styles"] = ["Deep House"]
+        with patch.object(fetch_discogs.config, "LABEL_SHOW_STYLES", True):
+            self.assertEqual(self.run_fetch([saved, new], arguments=()), 0)
+            self.assertEqual(self.run_fetch([saved, new], arguments=()), 0)
+        saved.refresh.assert_called_once()
+
+        conn = db.get_connection()
+        rows = conn.execute("SELECT title, styles FROM releases ORDER BY release_id").fetchall()
+        self.assertEqual(
+            [(row["title"], json.loads(row["styles"])) for row in rows],
+            [("Old", ["Techno", "Tech House", "Minimal"]), ("New", ["Deep House"])],
+        )
+        self.assertEqual(conn.execute("SELECT bpm FROM tracks WHERE id = 10").fetchone()[0], 128)
         conn.close()
 
     def test_failed_release_is_rolled_back_before_later_release_commits(self):

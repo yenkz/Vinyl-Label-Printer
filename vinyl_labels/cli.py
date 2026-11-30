@@ -25,6 +25,11 @@ COMMANDS = {
     "restore": "vinyl_labels.commands.database",
 }
 
+WORKFLOW_ORDER = (
+    "fetch", "beatport", "bandcamp", "spotify", "analyze", "edit",
+    "render", "print-test", "print",
+)
+
 
 def run(command, arguments=(), profile=None):
     """Run one existing command with this interpreter and return its status."""
@@ -43,7 +48,11 @@ def run(command, arguments=(), profile=None):
 def run_workflow(arguments, profile=None):
     parser = argparse.ArgumentParser(
         prog="python -m vinyl_labels workflow",
-        description="Run every automatic label stage sequentially.",
+        description="Run selected label stages in pipeline order.",
+    )
+    parser.add_argument(
+        "--steps",
+        help=f"comma-separated stages (overrides config.json): {', '.join(WORKFLOW_ORDER)}",
     )
     parser.add_argument("--all", action="store_true", help="revisit the full collection")
     parser.add_argument("--limit", type=int, help="maximum tracks for Beatport/audio stages")
@@ -56,23 +65,40 @@ def run_workflow(arguments, profile=None):
     if args.pace is not None and args.pace < 0:
         parser.error("--pace must be zero or more seconds")
 
-    common = ["--all"] if args.all else []
-    stages = [("fetch", common), ("beatport", ([str(args.limit)] if args.limit else []) + common)]
-    stages.append(("bandcamp", common))
-    if not args.skip_spotify:
-        stages.append(("spotify", common))
-    if not args.skip_analyze:
-        analyze_args = ([str(args.limit)] if args.limit else []) + common
-        if args.pace is not None:
-            analyze_args += ["--pace", str(args.pace)]
-        stages.append(("analyze", analyze_args))
-    stages.append(("render", common))
+    from .config import WORKFLOW_STAGES
 
-    for command, stage_args in stages:
-        print(f"\n==> {command}", flush=True)
+    selected = [step.strip() for step in args.steps.split(",")] if args.steps is not None else WORKFLOW_STAGES
+    source = "--steps" if args.steps is not None else "config.json"
+    for step in selected:
+        if step not in WORKFLOW_ORDER:
+            parser.error(f"{source}: unknown stage {step!r}. Choose from {', '.join(WORKFLOW_ORDER)}.")
+    skipped = set()
+    if args.skip_spotify:
+        skipped.add("spotify")
+    if args.skip_analyze:
+        skipped.add("analyze")
+    steps = [step for step in WORKFLOW_ORDER if step in selected and step not in skipped]
+    if not steps:
+        parser.error("choose at least one workflow stage after applying skip flags")
+
+    common = ["--all"] if args.all else []
+    limited = ([str(args.limit)] if args.limit else []) + common
+    pace = ["--pace", str(args.pace)] if args.pace is not None else []
+    stage_arguments = {
+        "beatport": limited,
+        "analyze": limited + pace,
+        "edit": ["--finish-review"],
+        "print-test": ["--test"],
+        "print": [],
+    }
+    print(f"Workflow: {' → '.join(steps)}", flush=True)
+    for step in steps:
+        print(f"\n==> {step}", flush=True)
+        command = "print" if step == "print-test" else step
+        stage_args = stage_arguments.get(step, common)
         status = run(command, stage_args, profile=profile) if profile else run(command, stage_args)
         if status:
-            print(f"Workflow stopped: {command} exited with status {status}.", file=sys.stderr)
+            print(f"Workflow stopped: {step} exited with status {status}.", file=sys.stderr)
             return status
     return 0
 

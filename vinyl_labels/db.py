@@ -30,7 +30,7 @@ from .profiles import ProfileError, current_profile, request_profile
 
 DB_PATH = current_profile().db_path
 BUSY_TIMEOUT_MS = 5_000
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Steps that operate on a record after it has been imported. When the workflow
 # ledger is introduced to an existing database, all existing records are
@@ -392,7 +392,8 @@ def _migrate_database(conn):
             label        TEXT,     -- record label, from Discogs
             catno        TEXT,     -- catalog number (e.g., "DDC005"), from Discogs
             released     TEXT,     -- vinyl release date ("2024-12-30"), from Discogs
-            cover_path   TEXT      -- local path to downloaded cover (covers/<id>.jpg)
+            cover_path   TEXT,     -- local path to downloaded cover (covers/<id>.jpg)
+            styles       TEXT      -- JSON array of Discogs styles; NULL until fetched
         );
 
         CREATE TABLE IF NOT EXISTS tracks (
@@ -517,7 +518,7 @@ def _migrate_database(conn):
     if "sello" in columns_releases and "label" not in columns_releases:
         conn.execute("ALTER TABLE releases RENAME COLUMN sello TO label")
         columns_releases.add("label")
-    for column in ("label", "catno", "released", "cover_path"):
+    for column in ("label", "catno", "released", "cover_path", "styles"):
         if column not in columns_releases:
             conn.execute(f"ALTER TABLE releases ADD COLUMN {column} TEXT")
     # Migration: the first time bpm_sources appears, we record there
@@ -581,6 +582,7 @@ def _migrate_database(conn):
             (8, "explicit_unknown_bpm_approval"),
             (9, "collection_profile_identity"),
             (10, "human_key_choices_and_refresh_queue"),
+            (11, "discogs_release_styles"),
         ),
     )
     conn.execute(

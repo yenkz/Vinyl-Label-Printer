@@ -27,11 +27,13 @@ fetch_discogs nor automatic searchers overwrite them.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import secrets
 import threading
 import webbrowser
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -56,9 +58,47 @@ PORT = 8765
 TEMPLATE_PATH = TEMPLATES_DIR / "editor.html"
 PAGE = TEMPLATE_PATH.read_text(encoding="utf-8")
 
+PENDING_BPM = """bpm IS NOT NULL
+    AND (COALESCE(bpm_verified, 0) = 0 OR COALESCE(bpm_needs_review, 0) = 1)"""
+PENDING_KEY = """key IS NOT NULL
+    AND (COALESCE(key_verified, 0) = 0 OR COALESCE(key_needs_review, 0) = 1)"""
+
+
+def pending_suggestions(conn):
+    rows = conn.execute(
+        f"SELECT id, ({PENDING_BPM}) AS pending_bpm, ({PENDING_KEY}) AS pending_key,"
+        " bpm, bpm_source, bpm_alt, bpm_needs_review,"
+        " key, key_source, key_alt, key_needs_review"
+        f" FROM tracks WHERE ({PENDING_BPM}) OR ({PENDING_KEY}) ORDER BY id"
+    ).fetchall()
+    return {
+        "version": hashlib.sha256(json.dumps([tuple(row) for row in rows]).encode()).hexdigest(),
+        "bpm": sum(row["pending_bpm"] for row in rows),
+        "key": sum(row["pending_key"] for row in rows),
+    }
+
+
+def accept_suggestions(expected):
+    """Confirm the current candidates together if they still match the editor."""
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        suggestions = pending_suggestions(conn)
+        if expected != suggestions["version"]:
+            return None
+        conn.execute(
+            "UPDATE tracks SET bpm_alt = NULL, bpm_needs_review = 0, bpm_verified = 1"
+            f" WHERE {PENDING_BPM}"
+        )
+        conn.execute(
+            "UPDATE tracks SET key_alt = NULL, key_needs_review = 0,"
+            f" key_verified = 1, key_human_approved = 1 WHERE {PENDING_KEY}"
+        )
+        return {"bpm": suggestions["bpm"], "key": suggestions["key"]}
+
 
 def read_data():
     conn = get_connection()
+    conn.execute("BEGIN")
     cursor = conn.cursor()
 
     # Every source that reported a BPM, per track (rows with bpm NULL are
@@ -144,8 +184,9 @@ def read_data():
     ).fetchone()
     if identity and identity["discogs_username"]:
         collection["username"] = identity["discogs_username"]
+    suggestions = pending_suggestions(conn)
     conn.close()
-    return {"releases": releases, "collection": collection}
+    return {"releases": releases, "collection": collection, "suggestions": suggestions}
 
 
 def save_bpm(track_id, bpm):
@@ -347,6 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                 **current_profile().public_info(),
                 "profiles": [profile.public_info() for profile in list_profiles()],
                 "session": getattr(getattr(self, "server", None), "editor_session", ""),
+                "workflow_review": self.workflow_review(),
             }
             # Prevent names containing HTML from terminating the script element.
             encoded = json.dumps(context).replace("<", "\\u003c")
@@ -370,6 +412,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def workflow_review(self):
+        server = getattr(self, "server", None)
+        return bool(getattr(server, "workflow_review", False) and current_profile() == server.launch_profile)
+
     def post_collection(self):
         if self.path not in (
             "/api/bpm",
@@ -379,6 +425,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/source",
             "/api/key-source",
             "/api/key-confirm",
+            "/api/accept-suggestions",
+            "/api/finish-review",
         ):
             self.send_error(404)
             return
@@ -387,8 +435,35 @@ class Handler(BaseHTTPRequestHandler):
             if length < 0 or length > 16_384:
                 raise ValueError
             request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict):
+                raise ValueError
+        except ValueError:
+            self.send_error(400)
+            return
+
+        if self.path == "/api/accept-suggestions":
+            expected = request.get("expected")
+            if not isinstance(expected, str):
+                self.send_error(400)
+                return
+            accepted = accept_suggestions(expected)
+            if accepted is None:
+                self.send_error(409)
+                return
+            self.respond(json.dumps(accepted))
+            return
+
+        if self.path == "/api/finish-review":
+            if not self.workflow_review():
+                self.send_error(404)
+                return
+            self.respond(json.dumps({"ok": True}))
+            self.server.shutdown()
+            return
+
+        try:
             track_id = int(request["id"])
-        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        except (TypeError, ValueError, KeyError, OverflowError):
             self.send_error(400)
             return
 
@@ -472,6 +547,7 @@ def main(arguments=None):
     )
     parser.add_argument("--port", type=int, default=PORT, help="local editor port (0 chooses a free port)")
     parser.add_argument("--no-browser", action="store_true", help="do not open a browser automatically")
+    parser.add_argument("--finish-review", action="store_true", help="enable Finish review for a workflow")
     args = parser.parse_args(arguments)
     init_db()
     try:
@@ -487,16 +563,22 @@ def main(arguments=None):
     server.collection_routes = True
     server.launch_profile = current_profile()
     server.editor_session = secrets.token_urlsafe(24)
+    server.workflow_review = args.finish_review
     url = f"http://localhost:{server.server_port}/collections/{server.launch_profile.id}/"
     print(f"BPM & key editor open at {url}")
     print("(if it didn't open on its own, go to that address in your browser)")
-    print("To stop: Ctrl+C\n")
+    if args.finish_review:
+        print("Click Finish review in the browser to continue the workflow. Ctrl+C cancels.\n")
+    else:
+        print("To stop: Ctrl+C\n")
     if not args.no_browser:
         threading.Timer(0.6, webbrowser.open, [url]).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nDone. All changes were already saved.")
+        if args.finish_review:
+            return 130
     finally:
         server.server_close()
     return 0

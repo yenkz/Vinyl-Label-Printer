@@ -1,0 +1,35 @@
+{
+  "_comments": {
+    "editing": "Edit the settings below in config.json. Run make render to refresh eligible labels after changing their appearance.",
+    "label_visual": {
+      "discogs_qr": "Print a QR code that opens the Discogs page for the exact pressing.",
+      "artwork": "Print the downloaded cover. If the cover is missing, the header uses text only."
+    },
+    "show_styles": {
+      "true": "Print up to four Discogs styles for each release. The next fetch fills in styles for older entries.",
+      "false": "Hide the styles line on labels."
+    },
+    "workflow_stages": {
+      "selection": "List at least one stage. Omitted stages are skipped. make todo runs the selected stages in the order below and stops at the first error.",
+      "fetch": "Sync the vinyl collection from Discogs. This can remove local entries for releases dropped from the collection.",
+      "beatport": "Look up BPM and key on Beatport.",
+      "bandcamp": "Fill missing cover art and track durations from Bandcamp.",
+      "spotify": "Fill remaining gaps in artwork, durations, and ISRCs. This stage needs Spotify credentials in .env.",
+      "analyze": "Measure missing BPMs and keys from audio. This stage can be slow and may leave suggestions for review.",
+      "edit": "Open the browser editor for BPM and key review. Click Finish review to continue the workflow.",
+      "render": "Generate or update labels once every track has a verified BPM or explicit approval to print with an unknown BPM.",
+      "print-test": "Check pending labels and estimate roll use without sending anything to the printer.",
+      "print": "Send eligible pending labels to the Brother printer after confirmation. Include this stage when you want physical copies."
+    }
+  },
+  "label_visual": "discogs_qr",
+  "show_styles": true,
+  "workflow_stages": [
+    "fetch",
+    "beatport",
+    "bandcamp",
+    "spotify",
+    "analyze",
+    "render"
+  ]
+}

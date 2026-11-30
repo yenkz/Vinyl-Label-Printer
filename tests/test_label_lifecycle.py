@@ -4,8 +4,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image
+from PIL import Image, ImageFont
 
+from vinyl_labels import config
 from vinyl_labels.commands import print_labels, render_labels
 from vinyl_labels.commands.render_labels import (
     archive_orphaned_pending,
@@ -16,6 +17,33 @@ from vinyl_labels.commands.render_labels import (
 
 
 class LabelArtifactLifecycleTests(unittest.TestCase):
+    def test_label_settings_switch_visual_and_limit_styles_to_four(self):
+        release = {
+            "release_id": 42, "artist": "Artist", "title": "Album", "label": "Label",
+            "catno": "CAT01", "released": "", "year": 2026, "cover_path": None,
+            "styles": '["Techno", "House", "Ambient", "Electro", "Trance"]',
+        }
+        font = ImageFont.load_default(22)
+        with (
+            mock.patch.object(config, "LABEL_SHOW_STYLES", True),
+            mock.patch.object(config, "LABEL_VISUAL", "discogs_qr"),
+            mock.patch.object(render_labels, "load_cover") as cover,
+        ):
+            qr_label = render_labels.render_release(release, [], *([font] * 4))
+            lines = render_labels.style_lines(release, font, 250)
+            self.assertEqual(" · ".join(lines), "Techno · House · Ambient · Electro")
+        cover.assert_not_called()
+
+        with (
+            mock.patch.object(config, "LABEL_SHOW_STYLES", False),
+            mock.patch.object(config, "LABEL_VISUAL", "artwork"),
+            mock.patch.object(render_labels, "load_cover", return_value=Image.new("RGB", (170, 170))),
+        ):
+            artwork_label = render_labels.render_release(release, [], *([font] * 4))
+            self.assertEqual(render_labels.style_lines(release, font, 250), [])
+        self.assertEqual(artwork_label.getpixel((16, 12)), (0, 0, 0))
+        self.assertEqual(qr_label.getpixel((16, 12)), (255, 255, 255))
+
     def test_release_id_parser_requires_positive_id_at_filename_end(self):
         self.assertEqual(release_id_from_path("Artist - Title (123).png"), 123)
         self.assertEqual(release_id_from_path("Artist - Title (123).PNG"), 123)

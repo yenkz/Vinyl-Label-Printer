@@ -46,8 +46,9 @@
 #   make render dry=1 profile=alex -> preview a friend's collection
 # A filter (d=...) forces regeneration for matching records, just like normal render.
 #
-# And to do everything automatic at once (including the slow audio fallback):
+# Run the stages selected in config.json or choose them for one run:
 #   make todo
+#   make todo steps=fetch,edit,render,print-test
 
 # uv lives in ~/.local/bin, which is not always in make's PATH,
 # so we search for it and if not found, use that path directly.
@@ -69,6 +70,7 @@ setup:
 	@test -x "$(UV)" || curl -LsSf https://astral.sh/uv/install.sh | sh
 	"$(UV)" sync --locked --all-extras --dev
 	@test -f .env || cp .env.example .env
+	@test -f config.json || cp config.example.json config.json
 	@echo "Ready. Now fill in your data in the .env file and run: make fetch"
 
 profiles:
@@ -129,4 +131,4 @@ print: render
 
 # Run the actual pipeline through the serial, fail-fast command orchestrator.
 todo:
-	$(PYTHON) -m vinyl_labels $(COLLECTION) workflow $(if $(full),--all,) $(if $(n),--limit $(n),) $(if $(pace),--pace $(pace),)
+	$(PYTHON) -m vinyl_labels $(COLLECTION) workflow $(if $(steps),--steps "$(steps)",) $(if $(full),--all,) $(if $(n),--limit $(n),) $(if $(pace),--pace $(pace),)

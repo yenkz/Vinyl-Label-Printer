@@ -23,6 +23,7 @@ roughly 1 second per new record (or per record with --all).
 
 import argparse
 import difflib
+import json
 import re
 import time
 
@@ -150,14 +151,16 @@ def main(arguments=None):
 
     conn = get_connection()
     cursor = conn.cursor()
-    existing_ids = {
-        row["release_id"] for row in cursor.execute("SELECT release_id FROM releases")
+    existing_styles = {
+        row["release_id"]: row["styles"]
+        for row in cursor.execute("SELECT release_id, styles FROM releases")
     }
 
     errors = []
     collection_ids = []
     imported = 0
     refreshed = 0
+    backfilled = 0
     skipped = 0
     traversed = 0
 
@@ -168,7 +171,11 @@ def main(arguments=None):
         try:
             release = item.release
             collection_ids.append(release.id)
-            if not refresh_all and release.id in existing_ids:
+            existing = release.id in existing_styles
+            backfill_styles = (
+                existing and config.LABEL_SHOW_STYLES and existing_styles[release.id] is None
+            )
+            if existing and not refresh_all and not backfill_styles:
                 skipped += 1
                 continue
 
@@ -176,6 +183,22 @@ def main(arguments=None):
             # if we hit the rate limit).
             with_retry(release.refresh)
             fetched_details = True
+            styles = json.dumps(list(dict.fromkeys(
+                style.strip() for style in (release.data.get("styles") or [])
+                if isinstance(style, str) and style.strip()
+            )))
+
+            if existing and not refresh_all:
+                # Backfill older collections without refreshing tracks or queuing enrichment.
+                cursor.execute(
+                    "UPDATE releases SET styles = ? WHERE release_id = ? AND styles IS NULL",
+                    (styles, release.id),
+                )
+                conn.commit()
+                existing_styles[release.id] = styles
+                backfilled += 1
+                time.sleep(1.1)
+                continue
 
             artist = (
                 " / ".join(clean_artist(a.name) for a in release.artists)
@@ -183,7 +206,7 @@ def main(arguments=None):
                 else "Unknown"
             )
 
-            action = "refreshing" if release.id in existing_ids else "new"
+            action = "refreshing" if existing else "new"
             print(f"[{i}/{total}] {artist} — {release.title} ({action})")
 
             # Record label and catalog number (for the label), plus the
@@ -230,17 +253,21 @@ def main(arguments=None):
 
             cursor.execute(
                 """
-                INSERT INTO releases (release_id, artist, title, year, label, catno, released)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO releases (release_id, artist, title, year, label, catno, released, styles)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(release_id) DO UPDATE SET
                     artist = excluded.artist,
                     title = excluded.title,
                     year = excluded.year,
                     label = excluded.label,
                     catno = excluded.catno,
-                    released = excluded.released
+                    released = excluded.released,
+                    styles = excluded.styles
                 """,
-                (release.id, artist, release.title, release.year or None, label, catalog_number, release_date),
+                (
+                    release.id, artist, release.title, release.year or None, label,
+                    catalog_number, release_date, styles,
+                ),
             )
 
             # The cover, directly from Discogs (the master source: it's the
@@ -313,7 +340,7 @@ def main(arguments=None):
             # A full Discogs refresh may have changed the track list. Make all
             # downstream steps pending for that release again. New releases
             # have no workflow rows yet, so they are already pending.
-            if release.id in existing_ids:
+            if existing:
                 cursor.execute(
                     "DELETE FROM track_workflow_steps WHERE track_id IN "
                     "(SELECT id FROM tracks WHERE release_id = ?)",
@@ -353,7 +380,7 @@ def main(arguments=None):
     # Only a complete, error-free traversal is authoritative enough to remove
     # records that are no longer in the Discogs collection.
     if not errors and collection_ids:
-        removed_ids = existing_ids - set(collection_ids)
+        removed_ids = existing_styles.keys() - set(collection_ids)
         if removed_ids and not refresh_all:
             backup = database.backup_database()
             print(f"\nSafety backup created before collection removals: {backup}")
@@ -396,6 +423,8 @@ def main(arguments=None):
         f"Done. {imported} new records imported, {refreshed} refreshed, "
         f"{skipped} existing records skipped."
     )
+    if backfilled:
+        print(f"Fetched Discogs styles for {backfilled} existing records.")
     if errors:
         print(f"{len(errors)} records had errors (see above).")
     print(f"Next step: {command_hint('beatport')}  (BPM and tonality)")

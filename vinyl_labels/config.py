@@ -1,17 +1,51 @@
-"""
-config.py — Technical settings for the project.
+"""Load label and workflow preferences, credentials, and printer settings."""
 
-No personal data here: your tokens and username live in the .env file
-(copy .env.example as .env and fill it in). This file only contains
-printer and label configuration, which you generally don't need to touch.
-"""
-
+import json
 import os
 
 from dotenv import load_dotenv
 
-from .paths import PROJECT_ROOT
+from .paths import PACKAGE_DIR, PROJECT_ROOT
 from .profiles import current_profile
+
+
+def _read_settings(path):
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Could not read {path.name}: {error}") from error
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path.name} must contain a JSON object.")
+    settings.pop("_comments", None)
+    return settings
+
+
+def load_settings(path):
+    defaults = _read_settings(PACKAGE_DIR.parent / "config.example.json")
+    settings = defaults | _read_settings(path) if path.exists() else defaults
+    unknown = settings.keys() - defaults.keys()
+    if unknown:
+        raise ValueError(f"Unknown setting in {path.name}: {', '.join(sorted(unknown))}.")
+    if settings["label_visual"] not in ("discogs_qr", "artwork"):
+        raise ValueError(f'{path.name}: label_visual must be "discogs_qr" or "artwork".')
+    if not isinstance(settings["show_styles"], bool):
+        raise ValueError(f"{path.name}: show_styles must be true or false.")
+    stages = settings["workflow_stages"]
+    if not isinstance(stages, list) or not stages or any(
+        not isinstance(stage, str) or not stage for stage in stages
+    ):
+        raise ValueError(f"{path.name}: workflow_stages must be a nonempty array of stage names.")
+    return settings
+
+
+try:
+    _settings = load_settings(PROJECT_ROOT / "config.json")
+except ValueError as error:
+    raise SystemExit(str(error)) from error
+
+LABEL_VISUAL = _settings["label_visual"]
+LABEL_SHOW_STYLES = _settings["show_styles"]
+WORKFLOW_STAGES = tuple(_settings["workflow_stages"])
 
 # Load variables from the .env file in this directory.
 load_dotenv(PROJECT_ROOT / ".env")

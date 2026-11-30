@@ -33,7 +33,16 @@
     padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; max-width: 240px; }
   #collection-owner { color: var(--muted); font-size: 12px; }
   #summary { color: var(--muted); font-size: 13px; }
-  #controls { margin-left: auto; display: flex; gap: 12px; align-items: center; }
+  #controls { margin-left: auto; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  #review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  #review-actions button {
+    font: inherit; font-size: 13px; color: var(--ink); background: var(--card);
+    padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer;
+  }
+  #review-actions button:hover:not(:disabled) { border-color: var(--accent); }
+  #review-actions button:disabled { opacity: .55; cursor: default; }
+  #review-status { color: var(--muted); font-size: 13px; }
+  #review-status:empty { display: none; }
   #search {
     font: inherit; padding: 6px 10px; width: 220px; color: var(--ink);
     border: 1px solid var(--line); border-radius: 7px; background: var(--card);
@@ -128,6 +137,11 @@
     <span id="collection-owner"></span>
   </div>
   <span id="summary"></span>
+  <div id="review-actions">
+    <button type="button" id="accept-suggestions" disabled>Accept all suggestions</button>
+    <button type="button" id="finish-review" hidden disabled>Finish review</button>
+    <span id="review-status" role="status"></span>
+  </div>
   <div id="controls">
     <label class="chk"><input type="checkbox" id="onlyMissing"> only missing BPM</label>
     <label class="chk"><input type="checkbox" id="onlyMissingKey"> only missing key</label>
@@ -176,24 +190,94 @@ collectionPicker.addEventListener('change', async () => {
   location.assign('/collections/' + encodeURIComponent(collectionPicker.value) + '/');
 });
 let data = { releases: [] };
+const acceptButton = document.getElementById('accept-suggestions');
+const finishButton = document.getElementById('finish-review');
+const reviewStatus = document.getElementById('review-status');
+finishButton.hidden = !collection.workflow_review;
+let reviewBusy = false;
+let reviewFinished = false;
+let loadVersion = 0;
+
+function updateReviewButtons() {
+  const suggestions = data.suggestions;
+  acceptButton.disabled = reviewBusy || reviewFinished || !suggestions ||
+    suggestions.bpm + suggestions.key === 0;
+  finishButton.disabled = reviewBusy || reviewFinished || !suggestions;
+}
 
 async function load() {
+  const version = ++loadVersion;
   const r = await api('api/data');
+  if (version !== loadVersion) return;
   if (!r.ok) {
     document.getElementById('summary').textContent = 'Could not load this collection. Reload the page to reconnect.';
     return;
   }
-  data = await r.json();
+  const snapshot = await r.json();
+  if (version !== loadVersion) return;
+  data = snapshot;
   document.getElementById('collection-owner').textContent = data.collection.username
     ? 'Discogs: ' + data.collection.username : '';
   render();
 }
+
+async function reviewAction(finish) {
+  const suggestions = data.suggestions;
+  if (reviewBusy || reviewFinished || !suggestions) return;
+  if (!finish && !confirm(
+    'Accept ' + suggestions.bpm + ' BPM and ' + suggestions.key + ' key suggestions ' +
+    'across ' + collection.name + '? This confirms the selected values. Missing BPMs require separate approval.'
+  )) return;
+
+  const list = document.getElementById('list');
+  reviewBusy = true;
+  list.inert = true;
+  collectionPicker.disabled = true;
+  updateReviewButtons();
+  reviewStatus.textContent = finish ? 'Finishing review…' : 'Accepting suggestions…';
+  try {
+    const saves = await Promise.allSettled([...pendingSaves]);
+    if (saves.some(result => result.status === 'rejected' || !result.value.ok)) {
+      reviewStatus.textContent = 'An edit could not be saved. Check the track and try again.';
+      return;
+    }
+    const r = await api(finish ? 'api/finish-review' : 'api/accept-suggestions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(finish ? {} : { expected: suggestions.version }),
+    });
+    if (finish && r.ok) {
+      reviewFinished = true;
+      reviewStatus.textContent = 'Review finished. The workflow is continuing in the terminal.';
+      return;
+    }
+    if (r.ok) {
+      const accepted = await r.json();
+      reviewStatus.textContent = 'Accepted ' + accepted.bpm + ' BPM and ' + accepted.key + ' key suggestions.';
+    } else {
+      reviewStatus.textContent = r.status === 409
+        ? 'Collection data changed. Review the latest values and try again.'
+        : 'Could not complete the action. Try again.';
+    }
+    await load();
+  } catch {
+    reviewStatus.textContent = 'Could not reach the editor. Reload the page to reconnect.';
+  } finally {
+    reviewBusy = false;
+    list.inert = reviewFinished;
+    collectionPicker.disabled = reviewFinished;
+    updateReviewButtons();
+  }
+}
+acceptButton.addEventListener('click', () => reviewAction(false));
+finishButton.addEventListener('click', () => reviewAction(true));
 
 let renderDeferred = false;
 document.addEventListener('focusout', () => {
   setTimeout(() => { if (renderDeferred) render(); }, 0);
 });
 function render() {
+  updateReviewButtons();
   if (document.activeElement?.matches('#list input')) {
     renderDeferred = true;
     return;
@@ -437,6 +521,7 @@ async function saveValue(id, bpm) {
         t.sources = (t.sources || []).filter(f => f.source !== 'manual');
         if (bpm !== null) t.sources.push({ source: 'manual', bpm: bpm, detail: null });
       }
+  void load();
   return true;
 }
 
@@ -455,7 +540,7 @@ async function useSource(id, source) {
         t.unknown_approved = 0;
         t.review = 0; t.alt = null; t.verified = 1;
       }
-  render();
+  await load();
 }
 
 async function onBpmChange(e) {
@@ -499,7 +584,7 @@ async function onKeyChange(e) {
   inp.title = res.key ? 'Key ' + res.key + ' (manual)' : 'Key: Camelot ("8A") or musical ("Am")';
   inp.classList.add('saved');
   setTimeout(() => inp.classList.remove('saved'), 900);
-  render();
+  await load();
 }
 
 async function useKeySource(id, source) {
@@ -518,7 +603,7 @@ async function useKeySource(id, source) {
         t.key_alt = null; t.key_alt_camelot = ''; t.key_review = 0;
         t.key_verified = 1; t.key_strength = chosen ? chosen.strength : null;
       }
-  render();
+  await load();
 }
 
 async function confirmKey(id) {
@@ -534,7 +619,7 @@ async function confirmKey(id) {
         t.key_alt = null; t.key_alt_camelot = '';
         t.key_review = 0; t.key_verified = 1;
       }
-  render();
+  await load();
 }
 
 async function confirmTrack(id) {
@@ -547,7 +632,7 @@ async function confirmTrack(id) {
   for (const release of data.releases)
     for (const t of release.tracks)
       if (t.id == id) { t.review = 0; t.alt = null; t.verified = 1; }
-  render();
+  await load();
 }
 
 document.getElementById('search').addEventListener('input', render);
@@ -559,6 +644,7 @@ document.getElementById('onlyUnvalidated').addEventListener('change', render);
 // Refresh every 20s (in case analyze_bpm.py is running in parallel),
 // unless you're typing a BPM or a key at that moment.
 setInterval(() => {
+  if (reviewBusy || reviewFinished || pendingSaves.size) return;
   const active = document.activeElement;
   if (!active || !(active.classList.contains('bpm') || active.classList.contains('key'))) load();
 }, 20000);
